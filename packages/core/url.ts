@@ -18,7 +18,8 @@ export type ParsedSource =
   | { provider: "x"; handle: string; id: string; canonicalUrl: string }
   | { provider: "bluesky"; handle: string; id: string; canonicalUrl: string }
   | { provider: "delve"; handle: string; id: string; canonicalUrl: string }
-  | { provider: "tiktok" | "instagram"; id: string; canonicalUrl: string }
+  | { provider: "tiktok"; id: string; canonicalUrl: string; short?: true }
+  | { provider: "instagram"; id: string; canonicalUrl: string }
   | { provider: "mastodon"; server: string; id: string; canonicalUrl: string }
   | { provider: "hackernews"; id: string; canonicalUrl: string }
   | { provider: "lobsters"; id: string; canonicalUrl: string; kind?: "story" }
@@ -123,11 +124,12 @@ export function parseSource(value: string): ParsedSource {
       if (!match) throw new Error(`Unsupported Instagram post URL: ${value}`);
       return { provider: "instagram", id: match[2]!, canonicalUrl: `https://www.instagram.com/${match[1] === "p" ? "p" : "reel"}/${match[2]}/` };
     }
+    if (url.port) throw new Error("TikTok URLs must use the standard HTTPS port");
     const post = /^\/@([a-zA-Z0-9_.]+)\/(photo|video)\/(\d+)\/?$/.exec(url.pathname);
     if (host === "tiktok.com" && post) return { provider: "tiktok", id: post[3]!, canonicalUrl: `https://www.tiktok.com/@${post[1]}/${post[2]}/${post[3]}` };
     const short = (host === "tiktok.com" ? /^\/t\/([a-zA-Z0-9]+)\/?$/ : /^\/([a-zA-Z0-9]+)\/?$/).exec(url.pathname);
     if (!short) throw new Error(`Unsupported TikTok post URL: ${value}`);
-    return { provider: "tiktok", id: short[1]!, canonicalUrl: `https://${host === "tiktok.com" ? "www.tiktok.com/t" : host}/${short[1]}/` };
+    return { provider: "tiktok", id: short[1]!, short: true, canonicalUrl: `https://${host === "tiktok.com" ? "www.tiktok.com/t" : host}/${short[1]}/` };
   }
   if (["reddit.com", "old.reddit.com", "new.reddit.com", "redd.it"].includes(host)) {
     if (url.protocol !== "https:" || url.username || url.password || url.port) throw new Error("Reddit URLs must use HTTPS without credentials or custom ports");

@@ -53,6 +53,76 @@ describe("Instagram and TikTok", () => {
     }
   });
 
+  test("retries a failed native TikTok share by the post ID in a checked first-party redirect", async () => {
+    const calls: string[] = [];
+    const original = "https://www.tiktok.com/t/AB12/";
+    const permalink = "https://www.tiktok.com/@alice/video/123";
+    const provider = new AtmosphereProvider("tiktok", async (input, init) => {
+      const url = String(input);
+      calls.push(url);
+      expect(init?.credentials).toBe("omit");
+      if (calls.length === 1) return new Response(null, { status: 404 });
+      if (calls.length === 2) {
+        expect(init?.method).toBe("HEAD");
+        expect(init?.redirect).toBe("manual");
+        return Response.redirect("https://vm.tiktok.com/SHORT/");
+      }
+      if (calls.length === 3) return Response.redirect(permalink + "?tracking=1");
+      return Response.json({ status: { ...status, id: "123", url: permalink, media: { all: [video] } } });
+    }, { nativeTikTokShortRedirects: true });
+    const [post] = await new SocialResolver({ tiktok: provider }).resolve([original + "?_t=tracking"]);
+    expect(calls).toEqual([
+      "https://api.atmosphere.tools/2/tiktok/status/AB12", original, "https://vm.tiktok.com/SHORT/",
+      "https://api.atmosphere.tools/2/tiktok/status/123",
+    ]);
+    expect(post!.canonicalUrl).toBe(permalink);
+    expect(post!.media.map(item => item.url)).toEqual([video.url]);
+  });
+
+  test("does not follow unsafe or looping TikTok redirects, or retry access denials", async () => {
+    const original = "https://www.tiktok.com/t/ABC/";
+    for (const location of ["https://outside.example/@alice/video/123", "https://www.tiktok.com:8443/@alice/video/123",
+      "https://user@www.tiktok.com/@alice/video/123", "http://www.tiktok.com/@alice/video/123",
+      "https://www.tiktok.com/login", original]) {
+      const calls: string[] = [];
+      const provider = new AtmosphereProvider("tiktok", async input => {
+        calls.push(String(input));
+        return calls.length === 1 ? new Response(null, { status: 404 }) : new Response(null, { status: 302, headers: { location } });
+      }, { nativeTikTokShortRedirects: true });
+      await expect(provider.resolve(parseSource(original))).rejects.toThrow("TikTok media is unavailable through Capture");
+      expect(calls).toEqual(["https://api.atmosphere.tools/2/tiktok/status/ABC", original]);
+    }
+    for (const http of [401, 403, 429, 503]) {
+      let calls = 0;
+      const provider = new AtmosphereProvider("tiktok", async () => {
+        calls++;
+        return new Response(null, { status: http });
+      }, { nativeTikTokShortRedirects: true });
+      await expect(provider.resolve(parseSource(original))).rejects.toThrow(`Atmosphere returned ${http}`);
+      expect(calls).toBe(1);
+    }
+  });
+
+  test("rejects a mismatched post ID after redirect or offers the link when media is still unavailable", async () => {
+    const original = parseSource("https://www.tiktok.com/t/ABC/");
+    const permalink = "https://www.tiktok.com/@alice/video/123";
+    const different = Response.json({ status: { ...status, id: "456", url: "https://www.tiktok.com/@alice/video/456", media: { all: [video] } } });
+    for (const [final, error] of [
+      [different, "Atmosphere returned a different post"],
+      [new Response(null, { status: 404 }), `TikTok media is unavailable through Capture (Atmosphere HTTP 404): ${permalink}`],
+    ] as const) {
+      let calls = 0;
+      const provider = new AtmosphereProvider("tiktok", async () => {
+        calls++;
+        if (calls === 1) return new Response(null, { status: 404 });
+        if (calls === 2) return Response.redirect(permalink);
+        return final;
+      }, { nativeTikTokShortRedirects: true });
+      await expect(provider.resolve(original)).rejects.toThrow(error);
+      expect(calls).toBe(3);
+    }
+  });
+
   test("ignores an unsafe poster without losing the source video", async () => {
     const provider = new AtmosphereProvider("tiktok", async () => Response.json({ status: {
       ...status, id: "123", url: "https://www.tiktok.com/@alice/video/123",

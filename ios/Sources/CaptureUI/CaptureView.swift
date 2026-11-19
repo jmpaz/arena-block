@@ -1050,7 +1050,9 @@ public struct CaptureRootView: View {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("capture.failed-source.open")
                 if session.canUseOriginalLink { originalLinkChoice }
-            } else {
+            }
+            if reading || !CaptureSourceAccess.originalLinkAvailable(session.draft?.problem)
+                || CaptureSourceAccess.tiktokMediaUnavailable(session.draft?.problem) {
                 Button(reading ? "Stop" : "Try again") {
                     if reading { session.cancelSourceRead() } else { session.resolve() }
                 }

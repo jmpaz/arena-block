@@ -368,6 +368,15 @@ final class CaptureCoreTests: XCTestCase {
 }
 
 extension CaptureCoreTests {
+    func testTikTokMedia404OffersAnExplicitLinkButAllowsRetry() {
+        let problem = "TikTok media is unavailable through Capture (Atmosphere HTTP 404): https://www.tiktok.com/@alice/video/123"
+        XCTAssertTrue(CaptureSourceAccess.tiktokMediaUnavailable(problem))
+        XCTAssertTrue(CaptureSourceAccess.originalLinkAvailable(problem))
+        XCTAssertFalse(CaptureSourceAccess.denied(problem))
+        XCTAssertEqual(CaptureSourceAccess.message(problem), "Capture couldn’t load this TikTok’s media right now. You can retry or keep just the link.")
+        XCTAssertFalse(CaptureSourceAccess.originalLinkAvailable("Atmosphere returned 429 for https://www.tiktok.com/@alice/video/123"))
+    }
+
     func testLinkedInIdentityAndAccessFallback() throws {
         let a = URL(string: "https://www.linkedin.com/posts/example_test-activity-1234567890123456789-abcd?tracking=1")!
         let b = URL(string: "https://linkedin.com/posts/other_test-activity-1234567890123456789-efgh")!

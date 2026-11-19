@@ -159,11 +159,16 @@ public enum CaptureSourceAccess {
         return redditDenied(problem) || (problem.hasPrefix("LinkedIn source page is unavailable or redirected") &&
             ["(HTTP 401)", "(HTTP 403)", "(HTTP 429)"].contains { problem.contains($0) })
     }
+    public static func tiktokMediaUnavailable(_ problem: String?) -> Bool {
+        problem?.hasPrefix("TikTok media is unavailable through Capture (Atmosphere HTTP 404): ") ?? false
+    }
     public static func originalLinkAvailable(_ problem: String?) -> Bool {
-        redditDenied(problem) || (problem?.hasPrefix("LinkedIn ") ?? false)
+        redditDenied(problem) || tiktokMediaUnavailable(problem) || (problem?.hasPrefix("LinkedIn ") ?? false)
     }
     public static func message(_ problem: String) -> String {
-        redditDenied(problem) ? "Reddit didn’t allow Capture to read this link. Full content could not be acquired." : problem
+        if redditDenied(problem) { return "Reddit didn’t allow Capture to read this link. Full content could not be acquired." }
+        if tiktokMediaUnavailable(problem) { return "Capture couldn’t load this TikTok’s media right now. You can retry or keep just the link." }
+        return problem
     }
 }
 

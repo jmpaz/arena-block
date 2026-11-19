@@ -12,6 +12,7 @@ import { manualExcerptPlan, excerptPlanFromDocument } from "./excerpt.ts";
 import { excerptPlanInputSchema } from "./excerpt-schema.ts";
 import { parseTextFragment } from "./text-fragment.ts";
 import { SocialResolver } from "./providers/index.ts";
+import { AtmosphereProvider } from "./providers/atmosphere.ts";
 import { BlueskyProvider } from "./providers/bluesky.ts";
 import { NativeSoundCloudProvider } from "./providers/soundcloud-native.ts";
 import { arenaMediaPost } from "./providers/arena-media.ts";
@@ -20,6 +21,7 @@ import { captureRenderRecipe, captureLayoutPreview } from "./render-recipe.ts";
 const host = globalThis as any;
 const jobs = new Map<string, AbortController>();
 function nativeResolver(captures = redditCapturesSchema.parse([]), substack = substackCapturesSchema.parse([])) { return new SocialResolver({ substack: new SubstackProvider(substack), reddit: new RedditProvider(undefined, captures), soundcloud: new NativeSoundCloudProvider(),
+  tiktok: new AtmosphereProvider("tiktok", undefined, { nativeTikTokShortRedirects: true }),
   bluesky: new BlueskyProvider(undefined, undefined, { retainConversationCoverage: true }) }); }
 const resolver = nativeResolver();
 host.captureCancel = (id: string) => jobs.get(id)?.abort();

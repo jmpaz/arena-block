@@ -25,6 +25,39 @@ function runtime(extra: Record<string, unknown> = {}) {
   return context;
 }
 
+test("installed native core gets TikTok media when the share code alone returns 404", async () => {
+  const share = "https://www.tiktok.com/t/ABC123/";
+  const canonical = "https://www.tiktok.com/@alice/video/7512345678901234567";
+  const endpoint = "https://api.atmosphere.tools/2/tiktok/status/";
+  const media = "https://cdn.example/video.mp4";
+  const calls: string[][] = [];
+  let complete!: (value: string, error: string | null) => void;
+  const context = runtime({
+    nativeHTTP: (id: number, raw: string) => {
+      const request = JSON.parse(raw);
+      calls.push([request.url, request.method, request.redirect]);
+      const base = { url: request.url, headers: {}, body: "" };
+      const response = request.url === endpoint + "ABC123" ? { ...base, status: 404 }
+        : request.url === share ? { ...base, status: 301, headers: { Location: canonical + "?_t=tracking" } }
+        : { ...base, status: 200, body: JSON.stringify({ status: { id: "7512345678901234567", url: canonical,
+          text: "A public video", created_at: "2026-11-19T00:00:00Z", author: { screen_name: "alice" },
+          media: { all: [{ type: "video", url: media, width: 720, height: 1280, duration: 21 }] } } }) };
+      queueMicrotask(() => context.captureHTTPComplete(id, JSON.stringify(response)));
+    },
+    nativeResolveComplete: (_: string, value: string, error: string | null) => complete(value, error),
+  });
+  const result = await new Promise<string>((resolve, reject) => {
+    complete = (value, error) => error ? reject(new Error(error)) : resolve(value);
+    context.captureResolve("tiktok-share-fallback", JSON.stringify([share]), '{"threadExpansion":"off"}');
+  });
+  expect(calls).toEqual([[endpoint + "ABC123", "GET", "error"], [share, "HEAD", "manual"],
+    [endpoint + "7512345678901234567", "GET", "error"]]);
+  const { plan } = JSON.parse(result);
+  expect(plan.block.canonicalSource).toBe(canonical);
+  expect(plan.block.kind).toBe("video");
+  expect(plan.sources[0].media[0].url).toBe(media);
+});
+
 test.each([BLUESKY, DELVE])("$provider facet acquisition and labeled/expanded links match the native bundle", async app => {
   const did = "did:plc:abcdefghijklmnopqrstuvwx", text = "👋 café 界 github.com/example/p... and Research notes";
   const first = text.indexOf("github.com"), second = text.indexOf("Research notes"), length = (value: string) => new TextEncoder().encode(value).length;
