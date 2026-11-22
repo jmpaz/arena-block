@@ -353,7 +353,7 @@ addCompositionOptions(program.command("render").description("Render a local medi
     }
     const { renderPlan } = await import("./render.ts");
     const directory = process.env.ARENA_BLOCK_CACHE_DIR ?? `${process.env.HOME}/.cache/arena-block`;
-    const media = await renderPlan(plan, join(directory, "rendered"));
+    const media = await renderPlan(plan, join(directory, "rendered"), { localPreview: true });
     if (!media) throw new Error("Plan rendered no media");
     await copyFile(media.path, options.output!);
     console.error(`${media.mimeType} ${media.size} bytes`);

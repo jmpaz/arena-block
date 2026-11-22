@@ -15,11 +15,11 @@ const USER_AGENT = "arena-block/0.1";
 const IMAGE_LONG_EDGE = 4096;
 const IMAGE_MIN_TILE = 256;
 const IMAGE_LIMIT_BYTES = 20 * 1024 * 1024;
-const VIDEO_LONG_EDGE = 1920;
-const VIDEO_MIN_TILE = 120;
-const VIDEO_MAX_FPS = 60;
-const VIDEO_LIMIT_BYTES = 250 * 1024 * 1024;
-const VIDEO_LIMIT_HEADROOM = 0.9;
+const ATTACHMENT_LIMIT_BYTES = 250 * 1024 * 1024;
+const VIDEO_BYTES_PER_MINUTE = 30_000_000;
+const VIDEO_SHORT_CLIP_BYTES = 3_000_000;
+const VIDEO_UPLOAD_MAX_BYTES = 90_000_000;
+const VIDEO_ENCODING_HEADROOM = 0.96;
 const VIDEO_BUFFER_SECONDS = 2;
 const VIDEO_CRF = 20;
 const VIDEO_PRESET = "medium";
@@ -39,7 +39,7 @@ export type RenderedMedia = {
   size: number;
 };
 
-export type RenderOptions = { signal?: AbortSignal; downloadTimeoutMs?: number; ytDlp?: YtDlpRunner; fetcher?: typeof fetch; maximumAudioBytes?: number };
+export type RenderOptions = { signal?: AbortSignal; downloadTimeoutMs?: number; ytDlp?: YtDlpRunner; fetcher?: typeof fetch; maximumAudioBytes?: number; localPreview?: boolean };
 
 function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) { void operation.catch(() => {}); return Promise.reject(signal.reason); }
@@ -183,6 +183,88 @@ export async function probe(path: string, signal?: AbortSignal): Promise<Probe> 
   };
 }
 
+export function videoUploadLimit(duration: number): number {
+  return Math.min(VIDEO_UPLOAD_MAX_BYTES, Math.max(VIDEO_SHORT_CLIP_BYTES, Math.floor(duration * VIDEO_BYTES_PER_MINUTE / 60)));
+}
+
+function minimumVideoBitrate(width: number, height: number, fps: number): number {
+  return Math.ceil(Math.max(400_000, width * height * fps * 0.014));
+}
+
+type UploadStream = {
+  codec_type: string;
+  codec_name: string;
+  profile?: string;
+  pix_fmt?: string;
+  width?: number;
+  height?: number;
+  sample_aspect_ratio?: string;
+  start_time?: string;
+  duration?: string;
+  bit_rate?: string;
+  avg_frame_rate?: string;
+  r_frame_rate?: string;
+  disposition?: { attached_pic?: number };
+  side_data_list?: { rotation?: number }[];
+};
+
+async function inspectUploadVideo(path: string, signal?: AbortSignal) {
+  const report = JSON.parse(await run([
+    FFPROBE, "-v", "error", "-show_entries",
+    "format=duration:stream=codec_type,codec_name,profile,pix_fmt,width,height,sample_aspect_ratio,start_time,duration,bit_rate,avg_frame_rate,r_frame_rate:stream_disposition=attached_pic:stream_side_data=rotation",
+    "-of", "json", path,
+  ], signal)) as { format: { duration: string }; streams: UploadStream[] };
+  const video = report.streams.find(stream => stream.codec_type === "video" && stream.disposition?.attached_pic !== 1);
+  const audio = report.streams.filter(stream => stream.codec_type === "audio");
+  const duration = Number(report.format.duration);
+  if (!video?.width || !video.height || !Number.isFinite(duration) || duration <= 0) {
+    throw new MediaInspectionError("Rendered video has no measurable dimensions or duration");
+  }
+  return { ...video, width: video.width, height: video.height, duration, pictureDuration: Number(video.duration),
+    streamCount: report.streams.length, audio,
+    fps: rate(video.avg_frame_rate) || rate(video.r_frame_rate) || 30 };
+}
+
+/** Enforce the final file budget on a fast-start H.264/AAC MP4 in private staging. */
+export async function prepareVideoUpload(path: string, staging: string, signal?: AbortSignal): Promise<string> {
+  return fitVideoUpload(path, staging, await inspectUploadVideo(path, signal), signal);
+}
+
+async function fitVideoUpload(path: string, staging: string, video: Awaited<ReturnType<typeof inspectUploadVideo>>, signal?: AbortSignal): Promise<string> {
+  const limit = videoUploadLimit(video.duration);
+  if ((await stat(path)).size <= limit) return path;
+
+  // Keep the finished soundtrack, reserving its measured bitrate and leaving
+  // room for MP4 sample tables, keyframes and encoder rate-control error.
+  const audioBitrate = video.audio.reduce((sum, stream) => sum + (Number(stream.bit_rate) || AUDIO_BITRATE), 0);
+  const floor = minimumVideoBitrate(video.width, video.height, video.fps);
+  let bitrate = Math.floor(limit * VIDEO_ENCODING_HEADROOM * 8 / video.duration - audioBitrate);
+  const output = join(staging, "upload.mp4");
+  const passlog = join(staging, "upload-pass");
+  for (let attempt = 0; attempt < 2 && bitrate >= floor; attempt++) {
+    const encode = [
+      FFMPEG, "-nostdin", "-v", "error", "-i", path, "-map", "0:v:0",
+      "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p", "-fps_mode", "passthrough",
+      "-force_key_frames", "expr:gte(t,n_forced*2)", "-b:v", String(bitrate), "-passlogfile", passlog, "-y",
+    ];
+    await run([...encode, "-pass", "1", "-an", "-f", "null", "-"], signal);
+    await run([...encode, "-pass", "2", "-map", "0:a?", "-c:a", "copy", "-movflags", "+faststart", output], signal);
+    const encoded = await inspectUploadVideo(output, signal);
+    const timingTolerance = Math.max(0.05, 1 / video.fps);
+    if (encoded.width !== video.width || encoded.height !== video.height || encoded.audio.length !== video.audio.length
+      || Math.abs(encoded.duration - video.duration) > timingTolerance
+      || encoded.audio.some((stream, index) => Math.abs(Number(stream.start_time) - Number(video.audio[index]!.start_time)) > timingTolerance
+        || Math.abs(Number(stream.duration) - Number(video.audio[index]!.duration)) > timingTolerance)) {
+      throw new MediaInspectionError("Compressed video changed dimensions, duration, or soundtrack timing. No block creation was attempted.");
+    }
+    const encodedLimit = Math.min(limit, videoUploadLimit(encoded.duration));
+    const bytes = (await stat(output)).size;
+    if (bytes <= encodedLimit) return output;
+    bitrate = Math.floor(bitrate * encodedLimit / bytes * 0.95);
+  }
+  throw new MediaBudgetError(`Rendered video cannot fit the ${limit}-byte upload limit at ${video.width}×${video.height} and ${video.fps.toFixed(2)} fps within the encoding quality floor. Trim the video or select fewer clips. No block creation was attempted.`);
+}
+
 /** Reject oversized video compositions before copying gigabytes or starting a long encode. */
 export function checkVideoInputBudget(ref: string, duration: number, bytes: number | undefined): void {
   checkKnownVideoBudget(ref, duration, bytes);
@@ -257,7 +339,6 @@ function verifyOriginalDuration(expected: number | undefined, actual: number): v
 }
 
 export { videoBitrate } from "../packages/core/render-recipe.ts";
-import { videoBitrate } from "../packages/core/render-recipe.ts";
 
 export function mosaicArguments(mosaic: Mosaic, output: string): string[] {
   const inputs = mosaic.tiles.flatMap((tile) => tile.kind === "video"
@@ -335,7 +416,6 @@ async function renderPlaylistArtwork(plan: BlockPlan, directory: string, options
 }
 
 async function renderVideo(plan: BlockPlan, directory: string, options: RenderOptions): Promise<RenderedMedia> {
-  const assets = assetMap(plan);
   const selected = selectedAssets(plan);
   if (!selected.length) throw new Error("Video plan selects no media");
   const videos = selected.filter(item => item.kind === "video");
@@ -350,7 +430,6 @@ async function renderVideo(plan: BlockPlan, directory: string, options: RenderOp
   }));
   if (videoInputs.reduce((sum, item) => sum + item.bytes, 0) > VIDEO_MAX_SOURCE_BYTES)
     throw new MediaBudgetError("Selected video inputs together exceed 750 MiB; choose fewer clips or use a frame");
-  const layout: LayoutNode = plan.block.layout ?? { kind: "media", ref: selected[0]!.ref };
   const staging = join(directory, ".staging", crypto.randomUUID());
   await mkdir(staging, { recursive: true });
   try {
@@ -370,25 +449,54 @@ async function renderVideo(plan: BlockPlan, directory: string, options: RenderOp
     }
     const probes = Object.fromEntries(staged.flatMap(({ item, probe }) => probe ? [[item.ref, probe]] : []));
     const recipe = captureRenderRecipe(plan, probes)!;
+    const duration = recipe.duration!;
+    const fps = recipe.fps!;
+    const audio = recipe.audio ?? [];
     const mosaic: Mosaic = {
       width: recipe.width,
       height: recipe.height,
-      fps: recipe.fps!,
-      duration: recipe.duration!,
-      bitrate: recipe.bitrate!,
-      ...(recipe.audio?.length ? { audio: recipe.audio.map(ref => staged.findIndex(entry => entry.item.ref === ref)) } : {}),
+      fps,
+      duration,
+      bitrate: options.localPreview ? recipe.bitrate! : Math.max(minimumVideoBitrate(recipe.width, recipe.height, fps),
+        Math.floor((videoUploadLimit(duration) * VIDEO_ENCODING_HEADROOM * 8 - (audio.length ? AUDIO_BITRATE * duration : 0)) / (duration + VIDEO_BUFFER_SECONDS))),
+      audio: audio.map(ref => staged.findIndex(entry => entry.item.ref === ref)),
       tiles: staged.map(({ item, path }) => ({ path, kind: item.kind, rect: recipe.tiles.find(tile => tile.ref === item.ref)!.rect })),
     };
-    const output = join(staging, "mosaic.mp4");
-    await run([FFMPEG, ...mosaicArguments(mosaic, output)], options.signal);
-    const verified = await probe(output, options.signal);
-    if (Math.abs(verified.duration - mosaic.duration) > Math.max(0.25, 2 / mosaic.fps) || (mosaic.audio?.length && !verified.audio)) {
-      throw new Error("The video export did not preserve the complete duration or selected audio; no block was created");
+    let output: string | undefined;
+    let inspection: Awaited<ReturnType<typeof inspectUploadVideo>> | undefined;
+    // Staging already remuxed this file with fast start. If the recipe leaves
+    // the picture and soundtrack alone, the staged video is already composed.
+    if (!options.localPreview && staged.length === 1 && staged[0]!.probe) {
+      const input = staged[0]!.path;
+      const video = await inspectUploadVideo(input, options.signal);
+      const tracksMatch = video.audio.length === audio.length && video.streamCount === 1 + audio.length;
+      if (tracksMatch && video.codec_name === "h264" && video.pix_fmt === "yuv420p"
+        && video.width === mosaic.width && video.height === mosaic.height
+        && (!video.sample_aspect_ratio || video.sample_aspect_ratio === "1:1")
+        && !video.side_data_list?.some(sideData => sideData.rotation)
+        && Math.abs(video.fps - fps) < 0.001 && Number(video.start_time) === 0 && Math.abs(video.duration - duration) <= 1 / fps
+        && video.audio.every(stream => stream.codec_name === "aac" && stream.profile === "LC")) {
+        output = input;
+        inspection = video;
+      }
     }
-    const bytes = new Uint8Array(await Bun.file(output).arrayBuffer());
-    if (bytes.byteLength > VIDEO_LIMIT_BYTES) {
-      throw new Error(`Normalized video is ${bytes.byteLength} bytes, above Are.na's ${VIDEO_LIMIT_BYTES} byte attachment limit`);
+    if (!output) {
+      output = join(staging, "mosaic.mp4");
+      await run([FFMPEG, ...mosaicArguments(mosaic, output)], options.signal);
     }
+    if (options.localPreview) {
+      const file = Bun.file(output);
+      if (file.size > ATTACHMENT_LIMIT_BYTES) throw new MediaBudgetError("Rendered video preview exceeds 250 MiB");
+      options.signal?.throwIfAborted();
+      return writeContentAddressed(directory, "mp4", new Uint8Array(await file.arrayBuffer()));
+    }
+    inspection ??= await inspectUploadVideo(output, options.signal);
+    if (!Number.isFinite(inspection.pictureDuration) || Math.abs(inspection.pictureDuration - duration) > Math.max(0.25, 2 / fps)
+      || inspection.audio.length !== Number(audio.length > 0)) {
+      throw new MediaInspectionError("Video export did not preserve the full picture duration and selected soundtrack. No block creation was attempted.");
+    }
+    const upload = await fitVideoUpload(output, staging, inspection, options.signal);
+    const bytes = new Uint8Array(await Bun.file(upload).arrayBuffer());
     options.signal?.throwIfAborted();
     return writeContentAddressed(directory, "mp4", bytes);
   } finally {
@@ -413,7 +521,7 @@ async function renderSoundCloudAudio(plan: BlockPlan, directory: string, options
     throw new Error("SoundCloud original download is unavailable for this retained plan");
   }
   const signal = AbortSignal.any([...(options.signal ? [options.signal] : []), AbortSignal.timeout(options.downloadTimeoutMs ?? 600_000)]);
-  const maximumBytes = Math.min(VIDEO_LIMIT_BYTES, Math.max(1, options.maximumAudioBytes ?? VIDEO_LIMIT_BYTES));
+  const maximumBytes = Math.min(ATTACHMENT_LIMIT_BYTES, Math.max(1, options.maximumAudioBytes ?? ATTACHMENT_LIMIT_BYTES));
   const staging = join(directory, ".staging", crypto.randomUUID());
   await mkdir(staging, { recursive: true });
   try {

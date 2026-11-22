@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createCanvas } from "@napi-rs/canvas";
 import { composePlan } from "../src/compose.ts";
-import { canvasSize, even, mosaicArguments, probe, renderPlan, tileRects, videoBitrate, type Mosaic, type Tile } from "../src/render.ts";
+import { canvasSize, even, mosaicArguments, prepareVideoUpload, probe, renderPlan, run, tileRects, videoBitrate, videoUploadLimit, type Mosaic, type Tile } from "../src/render.ts";
 import type { LayoutNode, MediaAsset, ResolvedPost } from "../src/types.ts";
 
 const ffmpeg = Bun.which("ffmpeg");
@@ -51,6 +51,13 @@ describe("video normalization", () => {
       expect(videoBitrate(duration) * (duration + 2) + 192_000 * duration)
         .toBeLessThanOrEqual(250 * 1024 * 1024 * 8 * 0.9);
     }
+  });
+
+  test("caps the complete upload with an allowance for short clips and a total limit", () => {
+    expect(videoUploadLimit(0.1)).toBe(3_000_000);
+    expect(videoUploadLimit(60)).toBe(30_000_000);
+    expect(videoUploadLimit(171.15)).toBe(85_575_000);
+    expect(videoUploadLimit(600)).toBe(90_000_000);
   });
 
   test("tiles a video beside stacked images on even edges", () => {
@@ -130,6 +137,34 @@ describe("video normalization", () => {
 });
 
 describe("video rendering", () => {
+  test.skipIf(!ffmpeg)("fits an oversized finished clip and leaves a compliant one alone", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "arena-block-upload-"));
+    directories.push(directory);
+    const original = join(directory, "original.mp4");
+    await run([
+      ffmpeg!, "-v", "error", "-f", "lavfi", "-i", "color=s=640x360:r=30:d=1.5",
+      "-f", "lavfi", "-i", "sine=frequency=440:duration=1.5", "-vf", "noise=alls=70:allf=t+u",
+      "-c:v", "libx264", "-preset", "ultrafast", "-crf", "5", "-c:a", "aac", "-movflags", "+faststart", original,
+    ]);
+    expect(Bun.file(original).size).toBeGreaterThan(videoUploadLimit(1.5));
+    const output = await prepareVideoUpload(original, directory);
+    expect(output).not.toBe(original);
+    expect(Bun.file(output).size).toBeLessThanOrEqual(videoUploadLimit(1.5));
+    expect(await probe(output)).toEqual(await probe(original));
+    const audioHash = (file: string) => run([ffmpeg!, "-v", "error", "-i", file, "-map", "0:a:0", "-c", "copy", "-f", "hash", "-"]);
+    expect(await audioHash(output)).toBe(await audioHash(original));
+    expect(await prepareVideoUpload(output, directory)).toBe(output);
+
+    const plan = composePlan([{
+      provider: "x", id: "1", canonicalUrl: "https://x.com/example/status/1",
+      author: { handle: "example" }, text: "Single compatible clip",
+      media: [{ ...asset("1.1", "video", 640, 360), url: Bun.pathToFileURL(output).href }],
+    }], { media: "all" });
+    const rendered = await renderPlan(plan, join(directory, "rendered"));
+    const videoHash = (file: string) => run([ffmpeg!, "-v", "error", "-i", file, "-map", "0:v:0", "-c", "copy", "-f", "hash", "-"]);
+    expect(await videoHash(rendered!.path)).toBe(await videoHash(output));
+  }, 60_000);
+
   test.skipIf(!ffmpeg).each([false, true])("composites a clip and a still into one mp4 (supplementary: %s)", async (supplementary) => {
     const directory = await mkdtemp(join(tmpdir(), "arena-block-render-"));
     directories.push(directory);

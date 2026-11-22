@@ -23,6 +23,8 @@ bun run src/cli.ts publish --plan ./plan.json --to your-channel --dry-run
 
 Help text wraps to the terminal width, or to 80 columns when piped; `COLUMNS` sets another width, and `NO_COLOR=1` turns off color.
 
+CLI and daemon video uploads have a final file budget of 30 MB per minute, with a 3 MB allowance for clips up to six seconds and a 90 MB total cap (1 MB = 1,000,000 bytes). Oversized renders try up to two bitrate-targeted encodes and stop before creating a block if the required bitrate falls below the quality floor (max of 400 kbps and 0.014 bpp/frame). A compatible single clip that already fits the composition and budget skips re-encoding.
+
 ```sh
 arena-block render --plan ./plan.json --layout reading --output-dir ./previews
 arena-block thread 'https://bsky.app/profile/example.com/post/first' --scope chain --output-dir ./drafts
