@@ -413,8 +413,6 @@
           value = value.split(address).join("");
         return normalize(value);
       };
-      const expandedLinks = body.cloneNode(true);
-      const observedLinks = body.cloneNode(true);
       function authoredURL(anchor) {
         const raw = anchor.getAttribute("href");
         if (!raw || /[\u0000-\u0020<>]/.test(raw))
@@ -428,28 +426,31 @@
           return;
         }
       }
-      for (const anchor of all(expandedLinks.querySelectorAll("a[href]"))) {
-        const checked = authoredURL(anchor);
-        if (!checked || anchor.querySelector("img,video,audio"))
-          continue;
-        const destination = checked.address, address = destination.href;
-        const label = (anchor.textContent ?? "").trim();
-        const withoutScheme = address.replace(/^https?:\/\//, "");
-        const short = withoutScheme.replace(/^www\./, "").replace(/\/$/, "");
-        if ([withoutScheme, withoutScheme.replace(/\/$/, ""), short].includes(label))
-          anchor.textContent = destination.href;
+      function textWithExpandedLinks(sourceBody, form) {
+        const copy = sourceBody.cloneNode(true);
+        const schemeOmitted = [];
+        for (const anchor of all(copy.querySelectorAll("a[href]"))) {
+          const checked = authoredURL(anchor);
+          if (!checked || anchor.querySelector("img,video,audio"))
+            continue;
+          const destination = form === "canonical" ? checked.address.href : checked.observed;
+          const label = (anchor.textContent ?? "").trim();
+          const withoutScheme = destination.replace(/^https?:\/\//i, "");
+          const withoutTrailingSlash = withoutScheme.replace(/\/$/, "");
+          const short = withoutTrailingSlash.replace(/^www\./, "");
+          const prefix = label.endsWith("…") ? label.slice(0, -1) : "";
+          const ellipsized = anchor.classList.contains("note-link") && prefix !== "" && [withoutScheme, short].some((candidate) => prefix.length < candidate.length && candidate.startsWith(prefix));
+          if (ellipsized)
+            anchor.textContent = destination;
+          else if ([withoutScheme, withoutTrailingSlash, short].includes(label))
+            schemeOmitted.push({ anchor, destination });
+        }
+        const ellipsesExpanded = copy.textContent ?? "";
+        for (const { anchor, destination } of schemeOmitted)
+          anchor.textContent = destination;
+        return [ellipsesExpanded, copy.textContent ?? ""];
       }
-      for (const anchor of all(observedLinks.querySelectorAll("a[href]"))) {
-        const checked = authoredURL(anchor);
-        if (!checked || anchor.querySelector("img,video,audio"))
-          continue;
-        const label = (anchor.textContent ?? "").trim();
-        const withoutScheme = checked.observed.replace(/^https?:\/\//i, "");
-        const short = withoutScheme.replace(/^www\./, "").replace(/\/$/, "");
-        if ([withoutScheme, withoutScheme.replace(/\/$/, ""), short].includes(label))
-          anchor.textContent = checked.observed;
-      }
-      const bodyTexts = [...new Set([body.textContent ?? "", expandedLinks.textContent ?? "", observedLinks.textContent ?? ""])];
+      const bodyTexts = [...new Set([body.textContent ?? "", ...textWithExpandedLinks(body, "canonical"), ...textWithExpandedLinks(body, "observed")])];
       for (const expected of expectedQuotes) {
         if (target.id !== expected.id || handle.toLowerCase() !== expected.handle.toLowerCase() || name !== expected.name || String(structured?.author?.identifier) !== String(expected.userId) || !bodyTexts.some((text) => comparable(text) === comparable(expected.bodyText))) {
           throw new Error("Substack quoted Note changed from its comment attachment");

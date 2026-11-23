@@ -275,11 +275,8 @@ export async function readSubstackPage(expectedUrl?: string, environment?: {
     const mentions=all(body.querySelectorAll('[class*="node-substack_mention"]')).map(e=>e.textContent??"").filter(Boolean);
     const cardURLs=attachmentEvidence?.attachments.filter((a:any)=>a.kind==="article").map((a:any)=>a.url)??[];
     const comparable=(value:string)=>{for(const mention of mentions)value=value.split(`@${mention}`).join(mention);for(const address of cardURLs)value=value.split(address).join("");return normalize(value);};
-    // Public Note HTML shortens URL-only anchors to a host/path label. Compare
-    // that presentation with the observed destination, without treating custom
-    // authored link labels as URLs or changing the retained HTML.
-    const expandedLinks = body.cloneNode(true) as Element;
-    const observedLinks = body.cloneNode(true) as Element;
+    // Public Note HTML can omit the scheme or ellipsize a URL-only label.
+    // Expand those labels only for comparison with the independent source text.
     function authoredURL(anchor: Element): {address: URL; observed: string} | undefined {
       const raw = anchor.getAttribute("href");
       if (!raw || /[\u0000-\u0020<>]/.test(raw)) return undefined;
@@ -289,24 +286,29 @@ export async function readSubstackPage(expectedUrl?: string, environment?: {
         return {address, observed: /^https?:\/\//i.test(raw) ? raw : address.href};
       } catch { return undefined; }
     }
-    for (const anchor of all(expandedLinks.querySelectorAll("a[href]"))) {
-      const checked = authoredURL(anchor);
-      if (!checked || anchor.querySelector("img,video,audio")) continue;
-      const destination = checked.address, address = destination.href;
-      const label = (anchor.textContent ?? "").trim();
-      const withoutScheme = address.replace(/^https?:\/\//, "");
-      const short = withoutScheme.replace(/^www\./, "").replace(/\/$/, "");
-      if ([withoutScheme, withoutScheme.replace(/\/$/, ""), short].includes(label)) anchor.textContent = destination.href;
+    function textWithExpandedLinks(sourceBody: Element, form: "canonical" | "observed"): string[] {
+      const copy = sourceBody.cloneNode(true) as Element;
+      const schemeOmitted: Array<{ anchor: Element; destination: string }> = [];
+      for (const anchor of all(copy.querySelectorAll("a[href]"))) {
+        const checked = authoredURL(anchor);
+        if (!checked || anchor.querySelector("img,video,audio")) continue;
+        const destination = form === "canonical" ? checked.address.href : checked.observed;
+        const label = (anchor.textContent ?? "").trim();
+        const withoutScheme = destination.replace(/^https?:\/\//i, "");
+        const withoutTrailingSlash = withoutScheme.replace(/\/$/, "");
+        const short = withoutTrailingSlash.replace(/^www\./, "");
+        const prefix = label.endsWith("…") ? label.slice(0, -1) : "";
+        const ellipsized = anchor.classList.contains("note-link") && prefix !== "" &&
+          [withoutScheme, short].some(candidate => prefix.length < candidate.length && candidate.startsWith(prefix));
+        if (ellipsized) anchor.textContent = destination;
+        else if ([withoutScheme, withoutTrailingSlash, short].includes(label)) schemeOmitted.push({ anchor, destination });
+      }
+      // A Note can have both an ellipsized URL and a link authored as a bare domain.
+      const ellipsesExpanded = copy.textContent ?? "";
+      for (const { anchor, destination } of schemeOmitted) anchor.textContent = destination;
+      return [ellipsesExpanded, copy.textContent ?? ""];
     }
-    for (const anchor of all(observedLinks.querySelectorAll("a[href]"))) {
-      const checked = authoredURL(anchor);
-      if (!checked || anchor.querySelector("img,video,audio")) continue;
-      const label = (anchor.textContent ?? "").trim();
-      const withoutScheme = checked.observed.replace(/^https?:\/\//i, "");
-      const short = withoutScheme.replace(/^www\./, "").replace(/\/$/, "");
-      if ([withoutScheme, withoutScheme.replace(/\/$/, ""), short].includes(label)) anchor.textContent = checked.observed;
-    }
-    const bodyTexts = [...new Set([body.textContent ?? "", expandedLinks.textContent ?? "", observedLinks.textContent ?? ""])];
+    const bodyTexts = [...new Set([body.textContent ?? "", ...textWithExpandedLinks(body, "canonical"), ...textWithExpandedLinks(body, "observed")])];
     for (const expected of expectedQuotes) {
       if (target.id !== expected.id || handle.toLowerCase() !== expected.handle.toLowerCase() ||
           name !== expected.name || String(structured?.author?.identifier) !== String(expected.userId) ||
