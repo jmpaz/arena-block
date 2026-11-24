@@ -144,6 +144,65 @@ final class CaptureStorageTests: XCTestCase {
         XCTAssertEqual(exported["complete"] as? Bool, false)
     }
 
+    @MainActor func testCacheCleanupReclaimsOldRenderCopiesAndPreservesRecordsAndActiveTransfers() throws {
+        let root = try root(); defer { try? FileManager.default.removeItem(at: root) }
+        let db = root.appendingPathComponent("capture.sqlite")
+        let store = try CaptureStore(url: db)
+        let now = Date()
+        func render(_ draft: UUID = UUID(), attempt: UUID = UUID()) -> URL {
+            root.appendingPathComponent("renders/\(draft.uuidString)/\(attempt.uuidString)/\(UUID().uuidString).mp4")
+        }
+        let abandoned = render()
+        let kept = render()
+        let keptSibling = kept.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".image")
+        let pendingID = UUID()
+        let pending = render(pendingID)
+        let transferID = UUID()
+        let transferred = render(transferID)
+        let imported = root.appendingPathComponent("originals/pdfs/\(UUID().uuidString).pdf")
+        let tooNew = root.appendingPathComponent("previews/\(UUID().uuidString).jpg")
+        let unknown = abandoned.deletingLastPathComponent().appendingPathComponent("custom.mp4")
+        for file in [abandoned, kept, keptSibling, pending, transferred, imported, unknown, tooNew] {
+            try write(file, bytes: 1_024)
+            try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-172_800)], ofItemAtPath: file.path)
+        }
+        let legacyBytes: UInt64 = 2_361_336_711
+        let largeCache = try FileHandle(forWritingTo: abandoned)
+        try largeCache.truncate(atOffset: legacyBytes)
+        try largeCache.close()
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-172_800)], ofItemAtPath: abandoned.path)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-7_200)], ofItemAtPath: tooNew.path)
+        // A moved container and a snapshot encoded as a JSON string still protect the original attempt.
+        let retainedPath = "/old-container" + String(kept.path.dropFirst(root.path.count))
+        try store.save(["snapshotJSON": "{\"download\":\"\(retainedPath)\"}"], account: 42, kind: "deletedDraft", id: "restorable")
+        try store.save(["stage": "rendering"], account: 0, kind: "delivery", id: pendingID.uuidString)
+        try store.save(["captureID": transferID.uuidString], account: 0, kind: "deliveryTransfer", id: "upload")
+        let active = try NativeMediaWorkspace(container: root, purpose: "composition-preview")
+        let activePreview = active.directory.appendingPathComponent("preview.jpg"); try write(activePreview)
+
+        let automatic = try CaptureCacheCleanup.clean(container: root, manually: false, now: now)
+        XCTAssertEqual(automatic.removedBytes, Int64(legacyBytes))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: abandoned.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tooNew.path))
+        let manual = try CaptureCacheCleanup.clean(container: root, manually: true, now: now)
+        XCTAssertEqual(manual.removedBytes, 1_024)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tooNew.path))
+        for file in [kept, keptSibling, pending, transferred, imported, unknown, activePreview] {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: file.path), file.lastPathComponent)
+        }
+        XCTAssertEqual(try store.recordIDs(account: 42, kind: "deletedDraft"), ["restorable"])
+        XCTAssertEqual(try store.recordIDs(account: 0, kind: "delivery"), [pendingID.uuidString])
+    }
+
+    func testCacheCleanupDoesNotDeleteLegacyFilesWithoutAReadableJournal() throws {
+        let root = try root(); defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("previews/\(UUID().uuidString).jpg")
+        try write(file)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-172_800)], ofItemAtPath: file.path)
+        XCTAssertThrowsError(try CaptureCacheCleanup.clean(container: root, manually: true))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+    }
+
     func testInsufficientDeviceSpaceBlocksPromotionWithoutEvictingProtectedMedia() throws {
         let root = try root(); defer { try? FileManager.default.removeItem(at: root) }
         var free: Int64 = 100 * 1024 * 1024

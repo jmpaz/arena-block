@@ -71,6 +71,27 @@ final class StorageReportUITests: XCTestCase {
         XCTAssertFalse(app.buttons["storage-report.create"].exists)
     }
 
+    func testCacheClearsOldFilesOnLaunchAndLetsMeClearMoreFromSettings() {
+        let app = application()
+        app.launchEnvironment["CAPTURE_UI_CACHE_FIXTURE"] = "1"
+        app.launch()
+        let source = app.textFields["capture.source.1"]
+        XCTAssertTrue(source.waitForExistence(timeout: 10))
+        let input = source.value as? String
+        XCTAssertFalse(input?.isEmpty ?? true)
+        app.tabBars.buttons["Settings"].tap()
+        let clear = app.buttons["settings.clear-cache"]
+        reveal(clear, app)
+        XCTAssertTrue(clear.isEnabled)
+        clear.tap()
+        let amount = ByteCountFormatter.string(fromByteCount: 65_536, countStyle: .file)
+        XCTAssertTrue(app.staticTexts["Cleared \(amount)."].waitForExistence(timeout: 5), app.debugDescription)
+        clear.tap()
+        XCTAssertTrue(app.staticTexts["No unused cache files to clear."].waitForExistence(timeout: 5), app.debugDescription)
+        app.tabBars.buttons["Capture"].tap()
+        XCTAssertEqual(source.value as? String, input)
+    }
+
     func testColdURLRemainsIsolatedAcrossBackgroundAndActivation() {
         let app = application()
         if app.state != .notRunning { app.terminate() }

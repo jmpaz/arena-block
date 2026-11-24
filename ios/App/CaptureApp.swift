@@ -117,6 +117,7 @@ final class CaptureApplicationDelegate: NSObject, UIApplicationDelegate, Observa
             if resumeForeground, let session = visibleSession, let ticket = session.releaseForegroundAfterStorageReport() {
                 Task { await session.resumeForegroundAfterStorageReport(ifAdmitted: ticket) }
             }
+            visibleSession?.scheduleCacheCleanup()
         } catch { startupError = error.localizedDescription }
     }
 
@@ -198,6 +199,7 @@ final class CaptureApplicationDelegate: NSObject, UIApplicationDelegate, Observa
 
     func applicationDidBecomeActive(_ application: UIApplication) {
         guard !launchGate.isolatedReport else { return }
+        Self.session?.scheduleCacheCleanup()
         // A relaunched process has no proof that an unclaimed continued task
         // still owns execution. Persist the fence without assuming why it ended.
         try? Self.session?.prepareForegroundDelivery()
@@ -224,6 +226,7 @@ final class CaptureApplicationDelegate: NSObject, UIApplicationDelegate, Observa
 
     func applicationDidEnterBackground(_ application: UIApplication) {
         guard !launchGate.isolatedReport else { return }
+        Self.session?.cancelCacheCleanup()
         if Self.session?.hasPendingDeliveries == true { Self.beginSubmission() }
         Self.scheduleRecovery()
         Self.session?.releaseStoreForSuspension()

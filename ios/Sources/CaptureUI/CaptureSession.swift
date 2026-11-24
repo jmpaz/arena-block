@@ -35,10 +35,45 @@ public final class CaptureSession {
     var busy = false
     var deliveryRevision = 0
     var transferRevision = 0
+    private var cacheCleanupTask: Task<CaptureCacheCleanup.Result, Error>?
+    var cleaningCache: Bool { cacheCleanupTask != nil }
+    @ObservationIgnored private var lastCacheCleanup: Date?
+
+    public func scheduleCacheCleanup() {
+        guard isMainApplication, !cleaningCache, let ticket = foregroundWorkTicket,
+              Date().timeIntervalSince(lastCacheCleanup ?? .distantPast) >= 3_600 else { return }
+        #if DEBUG && targetEnvironment(simulator)
+        if isPreviewFixture && ProcessInfo.processInfo.environment["CAPTURE_UI_CACHE_FIXTURE"] != "1" { return }
+        #endif
+        lastCacheCleanup = Date()
+        Task {
+            guard allowsForegroundWork(ticket) else { return }
+            _ = try? await cleanCache(manually: false)
+        }
+    }
+
+    func cleanCache(manually: Bool = true) async throws -> CaptureCacheCleanup.Result {
+        guard !cleaningCache else { throw CaptureError.message("Capture is already cleaning the cache.") }
+        let location = container
+        let work = Task.detached(priority: .utility) { try CaptureCacheCleanup.clean(container: location, manually: manually) }
+        cacheCleanupTask = work
+        defer { cacheCleanupTask = nil }
+        return try await work.value
+    }
+
+    public func cancelCacheCleanup() {
+        guard let cacheCleanupTask else { return }
+        cacheCleanupTask.cancel()
+        lastCacheCleanup = nil
+    }
+
     private var foregroundAdmission = CaptureForegroundAdmission()
     public var foregroundWorkTicket: CaptureForegroundAdmission.Ticket? { foregroundAdmission.ticket }
     public func allowsForegroundWork(_ ticket: CaptureForegroundAdmission.Ticket) -> Bool { foregroundAdmission.allows(ticket) }
-    public func holdForegroundForStorageReport() { foregroundAdmission.hold() }
+    public func holdForegroundForStorageReport() {
+        foregroundAdmission.hold()
+        cancelCacheCleanup()
+    }
 
     public var scheduleRecovery: (() -> Void)?
     public var beginSubmission: (() -> Void)?
@@ -148,6 +183,16 @@ public final class CaptureSession {
             credentials = CredentialStore(accessGroup: nil)
             clientID = ""; callbackScheme = "capture-fixture"
             store = try CaptureStore(url: directory.appendingPathComponent("capture.sqlite"))
+            if ProcessInfo.processInfo.environment["CAPTURE_UI_CACHE_FIXTURE"] == "1" {
+                let previews = directory.appendingPathComponent("previews")
+                try FileManager.default.createDirectory(at: previews, withIntermediateDirectories: true)
+                for (id, age) in [("11111111-1111-4111-8111-111111111111", 172_800.0),
+                                  ("22222222-2222-4222-8222-222222222222", 7_200.0)] {
+                    let file = previews.appendingPathComponent(id + ".jpg")
+                    try Data(repeating: 0, count: 65_536).write(to: file)
+                    try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-age)], ofItemAtPath: file.path)
+                }
+            }
             account = fixture.account; api = fixture.api()
             if try store.value(Account.self, account: 0, kind: "account", id: "fixture") == nil {
                 try store.transaction {

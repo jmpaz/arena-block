@@ -18,11 +18,11 @@ When a session starts, and before each new preparation, the app deletes inactive
 
 Before preparing media, the app checks free space on the device and sets aside 1 MiB for metadata, alongside the usual per-source and upload size limits. When a preparation fails for lack of space, history and existing saves stay as they were.
 
-## Existing data
+## Cache cleanup
 
-If the app crashes after moving a render into place and before recording it, the file stays on disk with no record pointing to it. That alone doesn't show whether a draft, a restorable item, a background transfer or another process still needs the file.
+Capture checks its cache when you open the app and at most once an hour while returning to it. It removes generated render files and previews that are at least a day old and have no reference in retained records. In **Settings → Storage**, **Clear Cache** also removes eligible files older than one hour and reports the amount removed. Files still being prepared get time to be recorded. Inactive temporary workspaces can be cleared immediately.
 
-Safe deletion of existing data depends on a full inventory of files, compared against every kind of retained record and every active transfer; pending, canceled and uncertain saves, restorable drafts, recordings, source media and evidence all stay. Approval rests on an exact list of files, sizes and hashes, with the space each deletion would free, and the storage report covers part of that work.
+Cleanup recognizes the filenames Capture generates and checks the shared database before deleting them. A reference from a draft, a deleted draft you can restore, or a delivery keeps its files. The originating delivery also protects all files it could still be writing. Imported originals, active transfers, diagnostic files and unrecognized files stay in place. If Capture cannot read a complete set of references, it leaves the older generated files alone.
 
 ## Development inspection
 

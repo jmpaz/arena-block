@@ -73,6 +73,7 @@ struct SettingsView: View {
     @State private var defaultPickerDetent: PresentationDetent = .large
     @State private var disconnect = false
     @State private var problem: String?
+    @State private var cacheMessage: String?
     @State private var soundCloudServiceAddress = ""
     @State private var soundCloudServiceToken = ""
     var body: some View {
@@ -150,10 +151,28 @@ struct SettingsView: View {
                     }))
                 } header: { Text("Clipboard") }
             }
-            if let exportStorageReport {
-                Section {
-                    Button("Export storage report", action: exportStorageReport)
-                } header: { Text("Storage") } footer: { Text("New foreground checks pause until you choose Open Capture. Existing save processing may continue.") }
+            Section {
+                Button(session.cleaningCache ? "Cleaning cache…" : "Clear Cache") {
+                    cacheMessage = nil
+                    Task {
+                        do {
+                            let result = try await session.cleanCache()
+                            let amount = ByteCountFormatter.string(fromByteCount: result.removedBytes, countStyle: .file)
+                            if result.failedRemovals > 0 {
+                                cacheMessage = "Cleared \(amount). Some files couldn’t be removed. Try again later."
+                            } else {
+                                cacheMessage = result.removedBytes > 0 ? "Cleared \(amount)." : "No unused cache files to clear."
+                            }
+                        } catch is CancellationError { }
+                        catch { problem = error.localizedDescription }
+                    }
+                }
+                .disabled(session.cleaningCache)
+                .accessibilityIdentifier("settings.clear-cache")
+                if let cacheMessage { Text(cacheMessage).font(.footnote).foregroundStyle(.secondary) }
+                if let exportStorageReport { Button("Export storage report", action: exportStorageReport) }
+            } header: { Text("Storage") } footer: {
+                Text("Capture clears old unused downloads and previews automatically. Clearing the cache keeps drafts and saves.")
             }
         }
         .contentMargins(.top, 24, for: .scrollContent)
