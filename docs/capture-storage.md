@@ -6,9 +6,11 @@ The iOS app keeps drafts, source records and save receipts in a SQLite database 
 
 The report lives under **Export storage report** in Settings. **Create report** collects it, and **Save report to Files** exports it as JSON. The app-local `storage-report` URL opens the same screen.
 
-The app reads file metadata and record references within limits on time, size and count, measuring large media files from their metadata. It hashes paths and record IDs so reports stay comparable, and leaves authored text and credentials out of the export; the report flags scans that stopped early and files that changed during collection.
+The report scans the complete journal one record at a time and checks whether it changed during collection. The screen and JSON export contain category totals, file lengths, disk allocation reported by the file system, and counts. They contain no filenames, record identifiers, or capture content. A file linked from multiple records counts once. The reported allocation can differ from iOS Settings.
 
-While the report screen is open, the app holds off on new automatic checks in the foreground until **Open Capture** is chosen; the hold lasts through collection, cancellation, export to Files and app switching. Saves already in progress may keep running, and iOS and the Share extension may keep transferring files. Background transfers fall outside the report, so it can't establish which files are safe to delete.
+The report distinguishes clearable, recent and leased cache, saved media and originals, files kept for drafts or pending transfers, database and journal files, and system or other files. Affected files are unclassified if journal references could not be checked. Unreadable paths have unknown sizes and do not count as zero-byte files. iOS-managed transfer activity is unknown.
+
+While the report screen is open, the app holds off on new automatic checks in the foreground until **Open Capture** is chosen. Saves already in progress may keep running.
 
 ## Temporary media
 

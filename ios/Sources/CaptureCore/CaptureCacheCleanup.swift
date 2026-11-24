@@ -10,7 +10,7 @@ public enum CaptureCacheCleanup {
         public var checkedRecords = 0
     }
 
-    private struct Candidate {
+    struct Candidate {
         let file: URL
         let bytes: Int64
         let fileID: String
@@ -39,7 +39,7 @@ public enum CaptureCacheCleanup {
         return result
     }
 
-    private static func candidates(in container: URL, cutoff: Date) throws -> [Candidate] {
+    static func candidates(in container: URL, cutoff: Date) throws -> [Candidate] {
         let fm = FileManager.default
         func children(_ root: URL, keys: Set<URLResourceKey>) throws -> [URL] {
             try Task.checkCancellation()
@@ -124,13 +124,10 @@ public enum CaptureCacheCleanup {
         guard lock == SQLITE_OK else { throw InventoryFailure.unavailable }
         defer { sqlite3_exec(db, "ROLLBACK", nil, nil, nil) }
         guard try revision(db) == startRevision else { return nil }
-        let (references, producers, records) = inventory
-        var result = Result(checkedRecords: records)
+        var result = Result(checkedRecords: inventory.records)
         for candidate in candidates {
             try Task.checkCancellation()
-            if references.contains(candidate.fileID)
-                || candidate.attemptID.map(references.contains) == true
-                || candidate.draftID.map(producers.contains) == true { continue }
+            if inventory.references(candidate) || inventory.hasProducer(candidate) { continue }
             do {
                 try FileManager.default.removeItem(at: candidate.file)
                 result.removedBytes += candidate.bytes
@@ -146,7 +143,38 @@ public enum CaptureCacheCleanup {
         return result
     }
 
-    private static func readInventory(_ candidates: [Candidate], db: OpaquePointer) throws -> (references: Set<String>, producers: Set<String>, records: Int) {
+    struct Inventory {
+        var referenced: Set<String>
+        var pending: Set<String>
+        var producers: Set<String>
+        var transfers: Set<String>
+        var records: Int
+
+        func references(_ candidate: Candidate) -> Bool {
+            referenced.contains(candidate.fileID) || candidate.attemptID.map(referenced.contains) == true
+        }
+        func hasProducer(_ candidate: Candidate) -> Bool {
+            candidate.draftID.map(producers.contains) == true
+        }
+        func hasPendingReference(_ candidate: Candidate) -> Bool {
+            pending.contains(candidate.fileID) || candidate.attemptID.map(pending.contains) == true
+        }
+    }
+
+    static func withReadOnlyInventory<T>(container: URL, candidates: [Candidate], _ classify: (Inventory) throws -> T) throws -> (T, stable: Bool) {
+        var connection: OpaquePointer?
+        defer { sqlite3_close(connection) }
+        let path = container.appendingPathComponent("capture.sqlite").path
+        guard sqlite3_open_v2(path, &connection, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK,
+              let db = connection else { throw InventoryFailure.unavailable }
+        sqlite3_busy_timeout(db, 750)
+        let startRevision = try revision(db)
+        let inventory = try readInventory(candidates, db: db, projectPending: true)
+        let classified = try classify(inventory)
+        return (classified, try revision(db) == startRevision)
+    }
+
+    private static func readInventory(_ candidates: [Candidate], db: OpaquePointer, projectPending: Bool = false) throws -> Inventory {
         guard sqlite3_exec(db, "BEGIN", nil, nil, nil) == SQLITE_OK else { throw InventoryFailure.unavailable }
         defer { sqlite3_exec(db, "ROLLBACK", nil, nil, nil) }
         var query: OpaquePointer?
@@ -156,26 +184,31 @@ public enum CaptureCacheCleanup {
         }
 
         var references = Set<String>()
+        var pending = Set<String>()
         var producers = Set<String>()
+        var transfers = Set<String>()
         let candidateIDs = Set(candidates.map(\.fileID) + candidates.compactMap(\.attemptID))
         let candidateDrafts = Set(candidates.compactMap(\.draftID))
-        func visit(_ value: Any) {
+        func visit(_ value: Any, inUse: Bool) {
             if let text = value as? String {
                 guard text.utf8.count >= 36, text.contains("-") || text.contains("%") else { return }
                 let decoded = text.contains("%") ? text.removingPercentEncoding ?? text : text
                 uuidPattern.enumerateMatches(in: decoded, range: NSRange(decoded.startIndex..., in: decoded)) { match, _, _ in
                     if let match, let range = Range(match.range, in: decoded) {
                         let id = decoded[range].uppercased()
-                        if candidateIDs.contains(id) { references.insert(id) }
+                        if candidateIDs.contains(id) {
+                            references.insert(id)
+                            if inUse { pending.insert(id) }
+                        }
                     }
                 }
             } else if let dictionary = value as? [String: Any] {
                 for (key, value) in dictionary {
-                    visit(key)
-                    visit(value)
+                    visit(key, inUse: inUse)
+                    visit(value, inUse: inUse)
                 }
             } else if let array = value as? [Any] {
-                array.forEach(visit)
+                for item in array { visit(item, inUse: inUse) }
             }
         }
 
@@ -202,13 +235,19 @@ public enum CaptureCacheCleanup {
                     guard let transfer = record as? [String: Any], let owner = transfer["captureID"] as? String,
                           let captureID = UUID(uuidString: owner) else { throw InventoryFailure.transferOwner }
                     if candidateDrafts.contains(captureID.uuidString) { producers.insert(captureID.uuidString) }
+                    if projectPending, let transferID = UUID(uuidString: String(cString: id)) {
+                        transfers.insert(transferID.uuidString)
+                    }
                 }
-                visit(record)
+                let fields = projectPending ? record as? [String: Any] : nil
+                let draftInUse = recordKind == "deletedDraft" || (recordKind == "draft" && fields?["phase"] as? String != "saved")
+                let inUse = projectPending && (draftInUse || producerKinds.contains(recordKind) || recordKind == "deliveryTransfer")
+                visit(record, inUse: inUse)
             }
             records += 1
             status = sqlite3_step(query)
         }
         guard status == SQLITE_DONE else { throw InventoryFailure.incomplete }
-        return (references, producers, records)
+        return Inventory(referenced: references, pending: pending, producers: producers, transfers: transfers, records: records)
     }
 }

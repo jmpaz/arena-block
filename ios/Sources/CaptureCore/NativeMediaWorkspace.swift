@@ -90,6 +90,31 @@ public final class NativeMediaWorkspace {
         return true
     }
 
+    enum ReadOnlyState { case idle, leased, unknown }
+
+    static func readOnlyState(_ url: URL, container: URL, now: Date) -> ReadOnlyState {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+        let markerURL = url.appendingPathComponent(".owner.json")
+        guard let markerFile = try? markerURL.resourceValues(forKeys: keys),
+              markerFile.isRegularFile == true, markerFile.isSymbolicLink == false,
+              isOwnedDirectory(url, container: container),
+              let markerData = try? Data(contentsOf: markerURL),
+              let marker = try? JSONDecoder().decode(Marker.self, from: markerData), marker.createdAt <= now,
+              let files = try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: Array(keys)),
+              files.allSatisfy({ file in
+                  guard let values = try? file.resourceValues(forKeys: keys) else { return false }
+                  return values.isRegularFile == true && values.isSymbolicLink == false
+              }) else { return .unknown }
+        let fd = open(url.appendingPathComponent(".lease").path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return .unknown }
+        defer { close(fd) }
+        if flock(fd, LOCK_SH | LOCK_NB) == 0 {
+            flock(fd, LOCK_UN)
+            return .idle
+        }
+        return errno == EWOULDBLOCK ? .leased : .unknown
+    }
+
     private static func isInside(_ file: URL, _ root: URL) -> Bool {
         file.standardizedFileURL.path.hasPrefix(root.standardizedFileURL.path + "/")
     }

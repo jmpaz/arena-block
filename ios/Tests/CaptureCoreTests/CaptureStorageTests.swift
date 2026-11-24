@@ -219,12 +219,60 @@ final class CaptureStorageTests: XCTestCase {
                 }
             }
         }
+        let report = try CaptureStorageSummary.collect(main: root, shared: root, now: now)
+        XCTAssertEqual(report.checkedRecords, rowCount)
+        XCTAssertEqual(report.journal, .complete)
+        XCTAssertEqual(report.bucket(.eligibleCache).logicalBytes, 32)
+        XCTAssertEqual(report.bucket(.draftOrTransfer).logicalBytes, 32)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stale.path))
+
         let result = try CaptureCacheCleanup.clean(container: root, manually: true, now: now)
         XCTAssertEqual(result.checkedRecords, rowCount)
         XCTAssertEqual(result.removedBytes, 32)
         XCTAssertTrue(FileManager.default.fileExists(atPath: referenced.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path))
         XCTAssertEqual(try store.recordIDs(account: 42, kind: "draft").count, contentCount)
+    }
+
+    @MainActor func testStorageSummaryCountsNestedAndLinkedFilesOnceAndSeparatesUnknownTransfers() throws {
+        let main = try root(); defer { try? FileManager.default.removeItem(at: main) }
+        let shared = main.appendingPathComponent("group")
+        let store = try CaptureStore(url: shared.appendingPathComponent("capture.sqlite"))
+        let retained = shared.appendingPathComponent("originals/retained.pdf")
+        try write(retained, bytes: 103)
+        try FileManager.default.linkItem(at: retained, to: retained.deletingLastPathComponent().appendingPathComponent("linked.pdf"))
+        let transfer = UUID()
+        let request = shared.appendingPathComponent("delivery/\(transfer.uuidString).request.json")
+        try write(request, bytes: 47)
+        let unknown = shared.appendingPathComponent("delivery/unidentified.response.json")
+        try write(unknown, bytes: 53)
+        try store.save(["captureID": UUID().uuidString], account: 0, kind: "deliveryTransfer", id: transfer.uuidString)
+        let workspace = try NativeMediaWorkspace(container: shared, purpose: "composition-preview")
+        let cached = workspace.directory.appendingPathComponent("preview.jpg")
+        try write(cached, bytes: 137)
+
+        let report = try CaptureStorageSummary.collect(main: main, shared: shared)
+        XCTAssertEqual(report.journal, .complete)
+        XCTAssertEqual(report.checkedRecords, 1)
+        XCTAssertTrue(report.systemTransfersUnknown)
+        XCTAssertEqual(report.bucket(.retainedMedia).logicalBytes, 103)
+        XCTAssertEqual(report.bucket(.retainedMedia).files, 1)
+        XCTAssertEqual(report.bucket(.draftOrTransfer).logicalBytes, 47)
+        XCTAssertEqual(report.bucket(.unclassified).logicalBytes, 53)
+        XCTAssertGreaterThanOrEqual(report.bucket(.leasedCache).logicalBytes, 137)
+        XCTAssertEqual(report.bucket(.systemOther).logicalBytes, 0)
+        let exported = String(decoding: try JSONEncoder().encode(report), as: UTF8.self)
+        for privateValue in [retained.lastPathComponent, unknown.lastPathComponent, transfer.uuidString, main.path] {
+            XCTAssertFalse(exported.contains(privateValue))
+        }
+
+        try store.save(["unrecognizedOwner": true], account: 0, kind: "deliveryTransfer", id: "unrecognized")
+        let incomplete = try CaptureStorageSummary.collect(main: main, shared: shared)
+        XCTAssertEqual(incomplete.journal, .unreadable)
+        XCTAssertNil(incomplete.checkedRecords)
+        XCTAssertEqual(incomplete.bucket(.draftOrTransfer).logicalBytes, 0)
+        XCTAssertEqual(incomplete.bucket(.unclassified).logicalBytes, 100)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: request.path))
     }
 
     @MainActor func testCacheCleanupPreservesFilesWhenATransferOwnerIsUnrecognized() throws {

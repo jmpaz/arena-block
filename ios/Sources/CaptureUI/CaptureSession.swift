@@ -210,6 +210,19 @@ public final class CaptureSession {
                     try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-age)], ofItemAtPath: file.path)
                 }
             }
+            if ProcessInfo.processInfo.environment["CAPTURE_UI_STORAGE_SUMMARY_FIXTURE"] == "1" {
+                let old = Date().addingTimeInterval(-86_400 * 2)
+                for (path, bytes) in [
+                    ("previews/33333333-3333-4333-8333-333333333333.jpg", 1_250_000),
+                    ("originals/fixture.pdf", 2_500_000),
+                    ("delivery/unknown.response.json", 174_000)
+                ] {
+                    let file = directory.appendingPathComponent(path)
+                    try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try Data(repeating: 0x41, count: bytes).write(to: file)
+                    try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: file.path)
+                }
+            }
             account = fixture.account; api = fixture.api()
             if try store.value(Account.self, account: 0, kind: "account", id: "fixture") == nil {
                 try store.transaction {

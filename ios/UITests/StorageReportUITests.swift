@@ -93,6 +93,25 @@ final class StorageReportUITests: XCTestCase {
         XCTAssertEqual(source.value as? String, input)
     }
 
+    func testStorageSummaryShowsAggregateAllocationsAndUnknownFiles() {
+        let app = application()
+        app.launchEnvironment["CAPTURE_UI_STORAGE_SUMMARY_FIXTURE"] = "1"
+        _ = openWarmReport(app)
+        app.buttons["storage-report.create"].tap()
+        let total = app.descendants(matching: .any)["storage-report.category.Measured storage"].firstMatch
+        XCTAssertTrue(total.waitForExistence(timeout: 15), app.debugDescription)
+        let clearable = app.descendants(matching: .any)["storage-report.category.Clearable cache"].firstMatch
+        reveal(clearable, app)
+        XCTAssertTrue(clearable.label.contains("allocated"))
+        XCTAssertTrue(clearable.label.contains("logical"))
+        XCTAssertTrue(clearable.label.contains(ByteCountFormatter.string(fromByteCount: 1_250_000, countStyle: .file)))
+        shot("storage-summary-overview", app)
+        let unclassified = app.descendants(matching: .any)["storage-report.category.Unclassified files"].firstMatch
+        reveal(unclassified, app)
+        XCTAssertTrue(app.staticTexts["iOS background transfer activity is unknown."].exists)
+        shot("storage-summary-classification", app)
+    }
+
     func testColdURLRemainsIsolatedAcrossBackgroundAndActivation() {
         let app = application()
         if app.state != .notRunning { app.terminate() }
