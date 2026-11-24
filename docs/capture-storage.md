@@ -22,7 +22,7 @@ Before preparing media, the app checks free space on the device and sets aside 1
 
 Capture checks its cache when you open the app and at most once an hour while returning to it. It removes generated render files and previews that are at least a day old and have no reference in retained records. In **Settings → Storage**, **Clear Cache** also removes eligible files older than one hour and reports the amount removed. Files still being prepared get time to be recorded. Inactive temporary workspaces can be cleared immediately.
 
-Cleanup recognizes the filenames Capture generates and checks the shared database before deleting them. A reference from a draft, a deleted draft you can restore, or a delivery keeps its files. The originating delivery also protects all files it could still be writing. Imported originals, active transfers, diagnostic files and unrecognized files stay in place. If Capture cannot read a complete set of references, it leaves the older generated files alone.
+Cleanup recognizes the filenames Capture generates and scans the shared database one record at a time. It checks that the database has stayed unchanged before deleting any files. Settings shows the latest cleanup result. A reference from a draft, a deleted draft you can restore, or a delivery keeps its files. The originating delivery also protects all files it could still be writing. Imported originals, active transfers, diagnostic files and unrecognized files stay in place. If Capture cannot read a complete set of references, it leaves the older generated files alone.
 
 ## Development inspection
 

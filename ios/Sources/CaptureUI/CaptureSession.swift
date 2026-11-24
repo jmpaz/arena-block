@@ -37,6 +37,7 @@ public final class CaptureSession {
     var transferRevision = 0
     private var cacheCleanupTask: Task<CaptureCacheCleanup.Result, Error>?
     var cleaningCache: Bool { cacheCleanupTask != nil }
+    private(set) var automaticCacheMessage: String?
     @ObservationIgnored private var lastCacheCleanup: Date?
 
     public func scheduleCacheCleanup() {
@@ -48,7 +49,18 @@ public final class CaptureSession {
         lastCacheCleanup = Date()
         Task {
             guard allowsForegroundWork(ticket) else { return }
-            _ = try? await cleanCache(manually: false)
+            do {
+                let result = try await cleanCache(manually: false)
+                let summary: String
+                if result.removedBytes > 0 {
+                    let amount = ByteCountFormatter.string(fromByteCount: result.removedBytes, countStyle: .file)
+                    summary = "Automatic cleanup cleared \(amount)."
+                } else {
+                    summary = result.failedRemovals == 0 ? "Automatic cleanup found no unused cache files." : "Automatic cleanup ran."
+                }
+                automaticCacheMessage = result.failedRemovals == 0 ? summary : summary + " Some cached files couldn’t be removed."
+            } catch is CancellationError { }
+            catch { automaticCacheMessage = error.localizedDescription }
         }
     }
 
@@ -58,7 +70,12 @@ public final class CaptureSession {
         let work = Task.detached(priority: .utility) { try CaptureCacheCleanup.clean(container: location, manually: manually) }
         cacheCleanupTask = work
         defer { cacheCleanupTask = nil }
-        return try await work.value
+        let result = try await work.value
+        if ProcessInfo.processInfo.environment["CAPTURE_CACHE_DIAGNOSTICS"] == "1" {
+            let mode = manually ? "manual" : "automatic"
+            FileHandle.standardError.write(Data(("Capture cache \(mode): checked \(result.checkedRecords) records, removed \(result.removedBytes) bytes, \(result.failedRemovals) removal failures\n").utf8))
+        }
+        return result
     }
 
     public func cancelCacheCleanup() {

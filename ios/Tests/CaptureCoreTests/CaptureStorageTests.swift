@@ -194,6 +194,69 @@ final class CaptureStorageTests: XCTestCase {
         XCTAssertEqual(try store.recordIDs(account: 0, kind: "delivery"), [pendingID.uuidString])
     }
 
+    @MainActor func testCacheCleanupReadsAnEstablishedJournalBeforeRemovingAnything() throws {
+        let root = try root(); defer { try? FileManager.default.removeItem(at: root) }
+        let store = try CaptureStore(url: root.appendingPathComponent("capture.sqlite"))
+        let now = Date()
+        let stale = root.appendingPathComponent("previews/\(UUID().uuidString).jpg")
+        let referenced = root.appendingPathComponent("previews/\(UUID().uuidString).pdf")
+        for file in [stale, referenced] {
+            try write(file)
+            try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-172_800)], ofItemAtPath: file.path)
+        }
+
+        // Match the observed record count and approximate payload size on the iPhone.
+        let rowCount = 67_121
+        let contentCount = 4_000
+        let prose = String(repeating: "A retained paragraph with a nonmatching image-linked label.\n", count: 475)
+        try store.transaction {
+            for index in 0..<rowCount {
+                if index < contentCount {
+                    try store.save(["description": prose, "pdfPath": index == contentCount - 1 ? referenced.absoluteString : ""],
+                                   account: 42, kind: "draft", id: String(index))
+                } else {
+                    try store.save(["metadata": "retained operation"], account: 42, kind: "deliveryReceipt", id: String(index))
+                }
+            }
+        }
+        let result = try CaptureCacheCleanup.clean(container: root, manually: true, now: now)
+        XCTAssertEqual(result.checkedRecords, rowCount)
+        XCTAssertEqual(result.removedBytes, 32)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: referenced.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path))
+        XCTAssertEqual(try store.recordIDs(account: 42, kind: "draft").count, contentCount)
+    }
+
+    @MainActor func testCacheCleanupPreservesFilesWhenATransferOwnerIsUnrecognized() throws {
+        let root = try root(); defer { try? FileManager.default.removeItem(at: root) }
+        let store = try CaptureStore(url: root.appendingPathComponent("capture.sqlite"))
+        let file = root.appendingPathComponent("renders/\(UUID().uuidString)/\(UUID().uuidString)/\(UUID().uuidString).mp4")
+        try write(file)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-172_800)], ofItemAtPath: file.path)
+        try store.save(["legacyTransferState": "unknown"], account: 0, kind: "deliveryTransfer", id: "unknown")
+        XCTAssertThrowsError(try CaptureCacheCleanup.clean(container: root, manually: true)) {
+            XCTAssertTrue($0.localizedDescription.contains("identify a saved transfer"))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    @MainActor func testCacheCleanupPreservesFilesWhileAWriterHoldsTheJournal() throws {
+        let root = try root(); defer { try? FileManager.default.removeItem(at: root) }
+        let store = try CaptureStore(url: root.appendingPathComponent("capture.sqlite"))
+        let file = root.appendingPathComponent("previews/\(UUID().uuidString).jpg")
+        try write(file)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-7_200)], ofItemAtPath: file.path)
+        try store.transaction {
+            try store.save(["previewPath": file.path], account: 42, kind: "draft", id: "new")
+            XCTAssertThrowsError(try CaptureCacheCleanup.clean(container: root, manually: true)) {
+                XCTAssertTrue($0.localizedDescription.contains("busy"))
+            }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        }
+        XCTAssertEqual(try CaptureCacheCleanup.clean(container: root, manually: true).removedBytes, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+    }
+
     func testCacheCleanupDoesNotDeleteLegacyFilesWithoutAReadableJournal() throws {
         let root = try root(); defer { try? FileManager.default.removeItem(at: root) }
         let file = root.appendingPathComponent("previews/\(UUID().uuidString).jpg")

@@ -83,8 +83,9 @@ final class StorageReportUITests: XCTestCase {
         let clear = app.buttons["settings.clear-cache"]
         reveal(clear, app)
         XCTAssertTrue(clear.isEnabled)
-        clear.tap()
         let amount = ByteCountFormatter.string(fromByteCount: 65_536, countStyle: .file)
+        XCTAssertTrue(app.staticTexts["Automatic cleanup cleared \(amount)."].waitForExistence(timeout: 5), app.debugDescription)
+        clear.tap()
         XCTAssertTrue(app.staticTexts["Cleared \(amount)."].waitForExistence(timeout: 5), app.debugDescription)
         clear.tap()
         XCTAssertTrue(app.staticTexts["No unused cache files to clear."].waitForExistence(timeout: 5), app.debugDescription)

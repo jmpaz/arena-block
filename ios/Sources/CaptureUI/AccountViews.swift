@@ -169,7 +169,9 @@ struct SettingsView: View {
                 }
                 .disabled(session.cleaningCache)
                 .accessibilityIdentifier("settings.clear-cache")
-                if let cacheMessage { Text(cacheMessage).font(.footnote).foregroundStyle(.secondary) }
+                if let message = cacheMessage ?? session.automaticCacheMessage {
+                    Text(message).font(.footnote).foregroundStyle(.secondary)
+                }
                 if let exportStorageReport { Button("Export storage report", action: exportStorageReport) }
             } header: { Text("Storage") } footer: {
                 Text("Capture clears old unused downloads and previews automatically. Clearing the cache keeps drafts and saves.")

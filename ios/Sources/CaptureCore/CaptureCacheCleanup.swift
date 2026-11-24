@@ -7,6 +7,7 @@ public enum CaptureCacheCleanup {
     public struct Result: Sendable {
         public var removedBytes: Int64 = 0
         public var failedRemovals = 0
+        public var checkedRecords = 0
     }
 
     private struct Candidate {
@@ -73,69 +74,58 @@ public enum CaptureCacheCleanup {
         return result
     }
 
+    private enum InventoryFailure: LocalizedError {
+        case unavailable, busy, changed, incomplete, transferOwner
+
+        var errorDescription: String? {
+            let reason: String
+            switch self {
+            case .unavailable: reason = "Capture couldn’t open its saved records."
+            case .busy: reason = "Capture’s saved records are busy."
+            case .changed: reason = "Capture’s saved records changed during the check."
+            case .incomplete: reason = "Capture couldn’t finish checking its saved records."
+            case .transferOwner: reason = "Capture couldn’t identify a saved transfer."
+            }
+            return reason + " No cached files were removed. Try again later."
+        }
+    }
+
     private static func clearUnreferenced(_ candidates: [Candidate], in container: URL) throws -> Result {
         let database = container.appendingPathComponent("capture.sqlite")
-        var db: OpaquePointer?
-        defer { sqlite3_close(db) }
-        let unavailable = CaptureError.message("Capture couldn’t check which files are still in use. Try again later.")
-        guard sqlite3_open_v2(database.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK,
-              let db else { throw unavailable }
-        sqlite3_busy_timeout(db, 250)
-        // A writer cannot publish a new reference between our read and removal.
-        // Each renderer also has a delivery record before it starts writing.
-        guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { throw unavailable }
-        defer { sqlite3_exec(db, "ROLLBACK", nil, nil, nil) }
+        var connection: OpaquePointer?
+        defer { sqlite3_close(connection) }
+        guard sqlite3_open_v2(database.path, &connection, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK,
+              let db = connection else { throw InventoryFailure.unavailable }
+        sqlite3_busy_timeout(db, 750)
 
+        // Read a consistent snapshot without excluding writers. Before unlinking
+        // anything, reserve the write lock and verify that no other connection
+        // committed changes on this connection's data_version clock.
+        for _ in 0..<2 {
+            try Task.checkCancellation()
+            if let result = try clearIfUnchanged(candidates, db: db) { return result }
+        }
+        throw InventoryFailure.changed
+    }
+
+    private static func revision(_ db: OpaquePointer) throws -> Int32 {
         var query: OpaquePointer?
         defer { sqlite3_finalize(query) }
-        guard sqlite3_prepare_v2(db, "SELECT kind,id,value FROM records", -1, &query, nil) == SQLITE_OK else { throw unavailable }
+        guard sqlite3_prepare_v2(db, "PRAGMA data_version", -1, &query, nil) == SQLITE_OK,
+              sqlite3_step(query) == SQLITE_ROW else { throw InventoryFailure.unavailable }
+        return sqlite3_column_int(query, 0)
+    }
 
-        var references = Set<String>()
-        var producers = Set<String>()
-        let candidateIDs = Set(candidates.map(\.fileID) + candidates.compactMap(\.attemptID))
-        func visit(_ value: Any) {
-            if let text = value as? String {
-                let decoded = text.contains("%") ? text.removingPercentEncoding ?? text : text
-                for match in uuidPattern.matches(in: decoded, range: NSRange(decoded.startIndex..., in: decoded)) {
-                    if let range = Range(match.range, in: decoded) {
-                        let id = decoded[range].uppercased()
-                        if candidateIDs.contains(id) { references.insert(id) }
-                    }
-                }
-            } else if let dictionary = value as? [String: Any] {
-                dictionary.values.forEach(visit)
-            } else if let array = value as? [Any] {
-                array.forEach(visit)
-            }
-        }
-
-        let started = ProcessInfo.processInfo.systemUptime
-        var records = 0
-        var totalBytes = 0
-        var status = sqlite3_step(query)
-        while status == SQLITE_ROW {
-            try Task.checkCancellation()
-            records += 1
-            let count = Int(sqlite3_column_bytes(query, 2))
-            guard records <= 50_000, count > 0, count <= 256_000_000 - totalBytes,
-                  ProcessInfo.processInfo.systemUptime - started < 2,
-                  let kind = sqlite3_column_text(query, 0), let id = sqlite3_column_text(query, 1),
-                  let bytes = sqlite3_column_blob(query, 2),
-                  let record = try? JSONSerialization.jsonObject(with: Data(bytes: bytes, count: count), options: .fragmentsAllowed) else { throw unavailable }
-            totalBytes += count
-            let recordKind = String(cString: kind)
-            if producerKinds.contains(recordKind) { producers.insert(String(cString: id).uppercased()) }
-            if recordKind == "deliveryTransfer" {
-                guard let transfer = record as? [String: Any], let owner = transfer["captureID"] as? String,
-                      let captureID = UUID(uuidString: owner) else { throw unavailable }
-                producers.insert(captureID.uuidString)
-            }
-            visit(record)
-            status = sqlite3_step(query)
-        }
-        guard status == SQLITE_DONE else { throw unavailable }
-
-        var result = Result()
+    private static func clearIfUnchanged(_ candidates: [Candidate], db: OpaquePointer) throws -> Result? {
+        let startRevision = try revision(db)
+        let inventory = try readInventory(candidates, db: db)
+        let lock = sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil)
+        if lock == SQLITE_BUSY || lock == SQLITE_LOCKED { throw InventoryFailure.busy }
+        guard lock == SQLITE_OK else { throw InventoryFailure.unavailable }
+        defer { sqlite3_exec(db, "ROLLBACK", nil, nil, nil) }
+        guard try revision(db) == startRevision else { return nil }
+        let (references, producers, records) = inventory
+        var result = Result(checkedRecords: records)
         for candidate in candidates {
             try Task.checkCancellation()
             if references.contains(candidate.fileID)
@@ -154,5 +144,71 @@ public enum CaptureCacheCleanup {
             } catch { result.failedRemovals += 1 }
         }
         return result
+    }
+
+    private static func readInventory(_ candidates: [Candidate], db: OpaquePointer) throws -> (references: Set<String>, producers: Set<String>, records: Int) {
+        guard sqlite3_exec(db, "BEGIN", nil, nil, nil) == SQLITE_OK else { throw InventoryFailure.unavailable }
+        defer { sqlite3_exec(db, "ROLLBACK", nil, nil, nil) }
+        var query: OpaquePointer?
+        defer { sqlite3_finalize(query) }
+        guard sqlite3_prepare_v2(db, "SELECT kind,id,value FROM records", -1, &query, nil) == SQLITE_OK else {
+            throw InventoryFailure.unavailable
+        }
+
+        var references = Set<String>()
+        var producers = Set<String>()
+        let candidateIDs = Set(candidates.map(\.fileID) + candidates.compactMap(\.attemptID))
+        let candidateDrafts = Set(candidates.compactMap(\.draftID))
+        func visit(_ value: Any) {
+            if let text = value as? String {
+                guard text.utf8.count >= 36, text.contains("-") || text.contains("%") else { return }
+                let decoded = text.contains("%") ? text.removingPercentEncoding ?? text : text
+                uuidPattern.enumerateMatches(in: decoded, range: NSRange(decoded.startIndex..., in: decoded)) { match, _, _ in
+                    if let match, let range = Range(match.range, in: decoded) {
+                        let id = decoded[range].uppercased()
+                        if candidateIDs.contains(id) { references.insert(id) }
+                    }
+                }
+            } else if let dictionary = value as? [String: Any] {
+                for (key, value) in dictionary {
+                    visit(key)
+                    visit(value)
+                }
+            } else if let array = value as? [Any] {
+                array.forEach(visit)
+            }
+        }
+
+        var records = 0
+        var status = sqlite3_step(query)
+        while status == SQLITE_ROW {
+            try Task.checkCancellation()
+            // The journal can be much larger than available memory. Each
+            // iteration retains one row and adds only matching candidate IDs.
+            try autoreleasepool {
+                let count = Int(sqlite3_column_bytes(query, 2))
+                guard count > 0, count <= 256_000_000,
+                      let kind = sqlite3_column_text(query, 0), let id = sqlite3_column_text(query, 1),
+                      let bytes = sqlite3_column_blob(query, 2),
+                      let record = try? JSONSerialization.jsonObject(with: Data(bytes: bytes, count: count), options: .fragmentsAllowed) else {
+                    throw InventoryFailure.incomplete
+                }
+                let recordKind = String(cString: kind)
+                if producerKinds.contains(recordKind) {
+                    let draftID = String(cString: id).uppercased()
+                    if candidateDrafts.contains(draftID) { producers.insert(draftID) }
+                }
+                if recordKind == "deliveryTransfer" {
+                    guard let transfer = record as? [String: Any], let owner = transfer["captureID"] as? String,
+                          let captureID = UUID(uuidString: owner) else { throw InventoryFailure.transferOwner }
+                    if candidateDrafts.contains(captureID.uuidString) { producers.insert(captureID.uuidString) }
+                }
+                visit(record)
+            }
+            records += 1
+            status = sqlite3_step(query)
+        }
+        guard status == SQLITE_DONE else { throw InventoryFailure.incomplete }
+        return (references, producers, records)
     }
 }
