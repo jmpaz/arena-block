@@ -108,7 +108,7 @@ test("extension core receives public Bluesky and Delve facets without changing s
   const cases = [
     { name: "bluesky-url", source: "https://bsky.app/profile/did:plc:pu2ln7ey5emgy37ovouqnncg/post/3mxk2eqkcks2d",
       target: "https://reference.example/ref_001",
-      hash: "222f808681002f3da7117ff97958128b3bfeb296fd7a8c680f65fc41fb15c032" },
+      hash: "27898f720223b565de97b63ca62fb8a1306a25e849b7dbfd8dfead0758967caa" },
     { name: "delve-url-quote-card", source: "https://delve.town/profile/did:plc:2vb3emjr2ttkwc2dj534fdqj/post/3mxjqkycz7c2e",
       target: "https://reference.example/ref_002",
       hash: "197d51ca5ab8fa21fbcc716a8eabaeadcd9ffbf83fdd523ff17aaf80b4e1c37d" },

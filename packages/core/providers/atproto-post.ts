@@ -71,6 +71,15 @@ function external(embed: Json, app: AtprotoApp): ResolvedPost["external"] {
   return { url, title: card.title, description: card.description, ...(thumbnailUrl ? { thumbnailUrl } : {}) };
 }
 
+// Bluesky link cards can appear by themselves or next to a quoted record.
+export function blueskyExternalCard(embed: Json | undefined): ResolvedPost["external"] {
+  const view = embed?.$type === "app.bsky.embed.recordWithMedia#view" ? object(embed.media) : embed;
+  if (view?.$type !== "app.bsky.embed.external#view") return undefined;
+  const card = object(view.external), url = referenceUrl(card?.uri);
+  if (!url || !/^https?:\/\//.test(url)) return undefined;
+  return { url, title: string(card?.title) ?? "", description: string(card?.description) ?? "" };
+}
+
 export function atprotoPostFromView(post: Json, app: AtprotoApp, depth = 0): ResolvedPost {
   if (depth > 8) throw new Error(`${app.label} quote nesting exceeds eight levels`);
   const author = object(post.author), record = object(post.record) ?? object(post.value);
@@ -194,7 +203,13 @@ export function atprotoMarkdown(post: ResolvedPost): string {
     text = pieces.join("");
   }
   const card = post.external;
-  const linked = card ? [`[${escapeLabel(card.title || card.url)}](${destination(card.url)})`, card.description].filter(Boolean).join("\n\n") : "";
+  // A Bluesky card supplies a URL, not more authored post text. Keep an
+  // existing inline link intact instead of adding a second copy at the end.
+  const cardUrl = card && referenceUrl(card.url);
+  const alreadyLinked = cardUrl && (text.includes(`](${destination(cardUrl)})`) ||
+    text.split(/\s+/u).some(token => referenceUrl(token.replace(/^<|>$/g, "")) === cardUrl));
+  const linked = post.provider === "bluesky" ? cardUrl && /^https?:\/\//.test(cardUrl) && !alreadyLinked ? destination(cardUrl) : ""
+    : card ? [`[${escapeLabel(card.title || card.url)}](${destination(card.url)})`, card.description].filter(Boolean).join("\n\n") : "";
   const embedded = post.embeddedRecord;
   const placeholder = embedded ? `*[Embedded record ${embedded.status}: ${escapeLabel(embedded.uri)}]*` : "";
   return [text, linked, placeholder].filter(Boolean).join("\n\n");

@@ -5,7 +5,7 @@ import type { ResourceUri } from "@atcute/lexicons";
 import { resolvedPostSchema, type MediaAsset, type ResolvedPost } from "../types.ts";
 import type { ParsedSource } from "../url.ts";
 import type { SocialProvider } from "./provider.ts";
-import { atprotoMediaFromEmbed, BLUESKY } from "./atproto-post.ts";
+import { atprotoMediaFromEmbed, BLUESKY, blueskyExternalCard } from "./atproto-post.ts";
 
 type Json = Record<string, unknown>;
 
@@ -123,6 +123,7 @@ function postFromView(post: Json, fallback: Extract<ParsedSource, { provider: "b
   const cid = string(post.cid), did = string(author?.did);
   if (gallery || rawGallery) assertGallerySource(rawGallery, gallery, did);
   const quoteRecord = quotedRecord(embed);
+  const external = blueskyExternalCard(embed);
   const facets = record.$type === "app.bsky.feed.post" ? record.facets : undefined;
   if (facets !== undefined && !Array.isArray(facets)) throw new Error("Bluesky rich-text facets are malformed");
   const withFacets = Array.isArray(facets) && facets.length > 0;
@@ -144,6 +145,7 @@ function postFromView(post: Json, fallback: Extract<ParsedSource, { provider: "b
     ...(withIdentity ? { atproto: {
       uri, cid: cid!, authorDid: did!, record, ...(withFacets && record.reply ? { reply: record.reply as NonNullable<ResolvedPost["atproto"]>["reply"] } : {}),
     } } : {}),
+    ...(external ? { external } : {}),
     ...(quoteRecord ? { quote: postFromView(quoteRecord, fallback) } : {}),
   });
 }
