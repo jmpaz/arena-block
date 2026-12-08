@@ -76,12 +76,31 @@ struct SettingsView: View {
     @State private var cacheMessage: String?
     @State private var soundCloudServiceAddress = ""
     @State private var soundCloudServiceToken = ""
+    @State private var window: UIWindow?
+    @State private var oauth: OAuthConnection?
+    @State private var reconnecting = false
+    private var oauthAvailable: Bool { !session.clientID.isEmpty && !session.clientID.contains("$(") }
     var body: some View {
         Form {
             if let account = session.account {
                 Section("Account") {
                     LabeledContent("Name", value: account.name)
                     LabeledContent("Plan", value: account.tier.capitalized)
+                    if oauthAvailable {
+                        Button(reconnecting ? "Reconnecting…" : "Reconnect Are.na") {
+                            guard let window else { problem = "The account window is not ready. Try again."; return }
+                            reconnecting = true
+                            Task {
+                                defer { reconnecting = false; oauth = nil }
+                                do {
+                                    let connection = OAuthConnection(window: window); oauth = connection
+                                    let token = try await connection.connect(clientID: session.clientID, callbackScheme: session.callbackScheme)
+                                    await session.connect(token: token)
+                                } catch let error as ASWebAuthenticationSessionError where error.code == .canceledLogin { }
+                                catch { problem = error.localizedDescription }
+                            }
+                        }.disabled(reconnecting || session.busy)
+                    }
                     Button("Disconnect Are.na", role: .destructive) { disconnect = true }
                 }
                 Section {
@@ -188,6 +207,7 @@ struct SettingsView: View {
         .confirmationDialog("Disconnect Are.na?", isPresented: $disconnect, titleVisibility: .visible) {
             Button("Disconnect", role: .destructive) { session.disconnect(); dismiss() }
         }
+        .background(WindowReader { window = $0 }.frame(width: 0, height: 0))
     }
 }
 
