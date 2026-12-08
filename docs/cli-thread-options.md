@@ -18,3 +18,9 @@ The older forms `--thread-expansion on` and `off`, including `=on` and `=off`, s
 When a command repeats the option, the last value wins, and a value given to a subcommand overrides one given before it.
 
 These defaults cover new plans created by the CLI. `render --plan` and `publish --plan` use the plan as saved, with its policy and hash; an explicit `--mosaic-layout` derives a new layout without changing the original file. The iOS app, the browser extension, save recovery and the shared protocol keep their own thread defaults.
+
+## Threads
+
+For a single public Threads permalink, `-t` / `--thread-expansion` includes its contiguous same-author ancestor path and the explicit author continuation exposed by the public page. A selected reply keeps its branch; siblings and other authors’ replies are not appended. Without the flag, only the selected post is planned. Multiple explicit URLs keep their supplied order.
+
+The resolver stops rather than inventing a partial chain when source identities or parent paths change, required author-path data is missing or paginated, a post is inaccessible, or the chain exceeds 20 posts. Quoted posts follow the separate quote policy. `resolve` remains a normalized single-post read, matching its existing behavior.

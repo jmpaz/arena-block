@@ -85,7 +85,7 @@ function description(posts: ResolvedPost[]): string | undefined {
   return [...dates, ...introductions].join("\n\n---\n\n") || undefined;
 }
 
-const MEDIA_FIRST_PROVIDERS = new Set<ResolvedPost["provider"]>(["linkedin", "reddit", "instagram", "tiktok", "arena", "soundcloud"]);
+const MEDIA_FIRST_PROVIDERS = new Set<ResolvedPost["provider"]>(["linkedin", "reddit", "instagram", "tiktok", "threads", "arena", "soundcloud"]);
 
 function mediaMarker(media: MediaAsset[], frameRefs: Set<string>): string {
   if (!media.length) return "";

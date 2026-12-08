@@ -244,7 +244,11 @@ public enum NativeMediaRenderer {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let file = directory.appendingPathComponent(UUID().uuidString).appendingPathExtension(recipe.kind == "video" ? "mp4" : "jpg")
         do {
-            if recipe.kind == "video" { try await renderVideo(recipe: recipe, assets: assets, file: file) }
+            if recipe.kind == "video" {
+                if !(try await passthroughSingleVideo(recipe: recipe, assets: assets, file: file)) {
+                    try await renderVideo(recipe: recipe, assets: assets, file: file)
+                }
+            }
             else { try renderImage(recipe: recipe, assets: assets, file: file) }
             if recipe.kind == "video" {
                 let output = try await inspect(ref: "output", kind: "video", file: file)
@@ -331,6 +335,43 @@ public enum NativeMediaRenderer {
         guard let image = context.makeImage(), let destination = CGImageDestinationCreateWithURL(file as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else { throw CaptureError.message("Couldn't prepare the combined image.") }
         CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.92] as CFDictionary)
         guard CGImageDestinationFinalize(destination) else { throw CaptureError.message("Couldn't save the combined image.") }
+    }
+
+    /// A single uncropped video does not need a compositor. Besides avoiding
+    /// generational loss, passthrough preserves long VFR sample durations that
+    /// AVFoundation's compositor can truncate at the final presentation time.
+    static func passthroughSource(recipe: NativeMediaRecipe, assets: [String: NativeStagedMedia]) throws -> NativeStagedMedia? {
+        guard recipe.duration.isFinite, recipe.duration > 0, recipe.fps.isFinite, recipe.fps > 0, recipe.fps <= 60,
+              recipe.tiles.count == 1, let tile = recipe.tiles.first,
+              let media = assets[tile.ref], media.kind == "video",
+              media.width > 0, media.height > 0,
+              tile.rect == CGRect(x: 0, y: 0, width: recipe.width, height: recipe.height),
+              // Shared recipes round dimensions to even pixels for encoding.
+              abs(media.width / media.height * Double(recipe.height) - Double(recipe.width)) <= 1,
+              abs(media.duration - recipe.duration) < 0.001,
+              Set(recipe.audioRefs) == (media.hasAudio ? Set([tile.ref]) : Set<String>()),
+              let bytes = try media.fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              bytes > 0, bytes < recipe.maximumBytes else { return nil }
+        return media
+    }
+
+    private static func passthroughSingleVideo(recipe: NativeMediaRecipe, assets: [String: NativeStagedMedia], file: URL) async throws -> Bool {
+        guard let media = try passthroughSource(recipe: recipe, assets: assets) else { return false }
+        let asset = AVURLAsset(url: media.fileURL)
+        guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough),
+              exporter.supportedFileTypes.contains(.mp4) else { return false }
+        exporter.outputURL = file
+        exporter.outputFileType = .mp4
+        exporter.shouldOptimizeForNetworkUse = true
+        let cancellation = ExportCancellation(exporter: exporter)
+        try await withTaskCancellationHandler {
+            await exporter.export()
+            try Task.checkCancellation()
+            guard exporter.status == .completed else {
+                throw exporter.error ?? CaptureError.message("The original video could not be prepared.")
+            }
+        } onCancel: { cancellation.cancel() }
+        return true
     }
 
     private static func renderVideo(recipe: NativeMediaRecipe, assets: [String: NativeStagedMedia], file: URL) async throws {

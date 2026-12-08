@@ -15,6 +15,7 @@ import { RedditProvider } from "../../packages/core/providers/reddit.ts";
 import { ForumMagnumProvider } from "../../packages/core/providers/forum-magnum.ts";
 import { NativeSoundCloudProvider } from "../../packages/core/providers/soundcloud-native.ts";
 import { XProvider } from "../../packages/core/providers/x.ts";
+import { ThreadsProvider } from "../../packages/core/providers/threads.ts";
 import { compositionPolicySchema, type BlockPlan, type CompositionPolicy } from "../../packages/core/types.ts";
 import { parseSource, soundCloudShareURL } from "../../packages/core/url.ts";
 import { mediaSources, planMedia } from "../../packages/core/media-tree.ts";
@@ -50,6 +51,7 @@ const browserFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
 
 function resolver(fetcher: typeof fetch = browserFetch, captures: RedditBrowserCapture[] = [], substack: SubstackCapture[] = []): SocialResolver {
   return new SocialResolver({
+    threads: new ThreadsProvider(fetcher),
     arena: new ArenaMediaProvider(fetcher),
     reddit: new RedditProvider(fetcher, captures),
     substack: new SubstackProvider(substack, fetcher),
@@ -103,6 +105,7 @@ export function requiredOrigins(refs: string[], captures: RedditBrowserCapture[]
     if (source.kind === "url") continue;
     switch (parseSource(ref).provider) {
       case "substack": break; // Use the invoked tab or local public resolver; never request new host access.
+      case "threads": origins.add("https://www.threads.com/*"); break;
       case "arena": origins.add("https://api.are.na/*"); break;
       case "x": origins.add("https://api.fxtwitter.com/*"); break;
       case "bluesky": origins.add("https://public.api.bsky.app/*"); break;

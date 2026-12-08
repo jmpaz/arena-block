@@ -1,6 +1,7 @@
 export const CAPTURE_ORIGINS = [
   "https://api.are.na/*",
   "https://api.fxtwitter.com/*",
+  "https://www.threads.com/*",
   "https://public.api.bsky.app/*",
   "https://api.delve.town/*",
   "https://www.reddit.com/*",

@@ -87,7 +87,7 @@ const externalSchema = z.object({ url: z.url(), title: z.string(), description: 
 const embeddedRecordSchema = z.object({ uri: z.string().startsWith("at://"), status: z.enum(["not-found", "blocked", "detached", "unsupported"]), type: z.string().optional() });
 
 export type ResolvedPost = {
-  provider: "linkedin" | "substack" | "reddit" | "x" | "bluesky" | "delve" | "mastodon" | "tiktok" | "instagram" | "hackernews" | "lobsters" | "arena" | "web" | "soundcloud" | "forum_magnum";
+  provider: "threads" | "linkedin" | "substack" | "reddit" | "x" | "bluesky" | "delve" | "mastodon" | "tiktok" | "instagram" | "hackernews" | "lobsters" | "arena" | "web" | "soundcloud" | "forum_magnum";
   id: string;
   canonicalUrl: string;
   /** How this source entered the ordered composition. Provider reads omit this. */
@@ -129,7 +129,7 @@ export type ResolvedPost = {
 
 const resolvedPostNodeSchema: z.ZodType<ResolvedPost> = z.lazy(() =>
   z.object({
-    provider: z.enum(["linkedin", "substack", "reddit", "x", "bluesky", "delve", "mastodon", "tiktok", "instagram", "hackernews", "lobsters", "arena", "web", "soundcloud", "forum_magnum"]),
+    provider: z.enum(["threads", "linkedin", "substack", "reddit", "x", "bluesky", "delve", "mastodon", "tiktok", "instagram", "hackernews", "lobsters", "arena", "web", "soundcloud", "forum_magnum"]),
     id: z.string().min(1),
     canonicalUrl: z.url(),
     selection: z.object({ role: z.enum(["primary", "extra"]), origin: z.enum(["explicit", "expanded"]),

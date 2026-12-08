@@ -161,3 +161,15 @@ test("LinkedIn plans stop before submission to an older receiver", async () => {
   await expect(daemon.publish(linkedIn, ["channel"])).rejects.toThrow("No save was submitted");
   expect(reads).toEqual([{ path: "/v1/version", method: "GET" }]);
 });
+
+
+test("Threads plans stop before submission to an older receiver, including quoted sources", async () => {
+  const post = { provider: "threads" as const, id: "Fixture", canonicalUrl: "https://www.threads.com/@example/post/Fixture", author: { handle: "example" }, text: "Fixture", media: [] };
+  for (const source of [post, { provider: "x" as const, id: "1", canonicalUrl: "https://x.com/example/status/1", author: { handle: "example" }, text: "Quote", media: [], quote: post }]) {
+    const plan = composePlan([source]);
+    expect(requiredPlanCapabilities(plan)).toContain("threads-posts-v1");
+    const { daemon, reads } = client();
+    await expect(daemon.publish(plan, ["channel"])).rejects.toThrow("threads-posts-v1");
+    expect(reads).toEqual([{ path: "/v1/version", method: "GET" }]);
+  }
+});

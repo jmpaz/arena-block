@@ -8,6 +8,7 @@ const X_HOSTS = new Set([
 ]);
 
 export type ParsedSource =
+  | { provider: "threads"; handle: string; id: string; canonicalUrl: string }
   | { provider: "substack"; id: string; canonicalUrl: string }
   | { provider: "substack"; kind: "article"; id: string; canonicalUrl: string; slug: string; publicationHost: boolean }
   | { provider: "linkedin"; id: string; canonicalUrl: string }
@@ -49,6 +50,12 @@ export function parseSource(value: string): ParsedSource {
   const url = new URL(value);
   const host = url.hostname.toLowerCase().replace(/^www\./, "");
   const parts = url.pathname.split("/").filter(Boolean);
+  if (["threads.com", "threads.net"].includes(host)) {
+    if (url.protocol !== "https:" || url.username || url.password || url.port) throw new Error("Threads URLs must use HTTPS without credentials or custom ports");
+    const match = /^\/@([a-zA-Z0-9_.]+)\/post\/([a-zA-Z0-9_-]+)\/?$/.exec(url.pathname);
+    if (!match) throw new Error(`Unsupported Threads post URL: ${value}`);
+    return { provider: "threads", handle: match[1]!, id: match[2]!, canonicalUrl: `https://www.threads.com/@${match[1]}/post/${match[2]}` };
+  }
   const linkedInPost = host === "linkedin.com" ? /^\/posts\/([a-zA-Z0-9_-]+-activity-(\d+)-[a-zA-Z0-9_-]+)\/?$/.exec(url.pathname) : null;
   if (linkedInPost) {
     if (url.protocol !== "https:" || url.username || url.password || url.port) throw new Error("LinkedIn URLs must use HTTPS without credentials or custom ports");

@@ -264,6 +264,11 @@ public enum CaptureInput {
             let provider = host == "delve.town" ? "delve" : "bluesky"
             return "\(provider):\(parts[1].replacingOccurrences(of: "@", with: "").lowercased())/\(parts[3])"
         }
+        if ["threads.com", "threads.net"].contains(host), url.scheme?.lowercased() == "https",
+           url.user == nil, url.password == nil, url.port == nil,
+           url.path.range(of: #"^/@[a-zA-Z0-9_.]+/post/[a-zA-Z0-9_-]+/?$"#, options: .regularExpression) != nil {
+            return "threads:\(parts[2])"
+        }
         if ["reddit.com", "old.reddit.com", "new.reddit.com", "redd.it"].contains(host),
            url.scheme?.lowercased() == "https", url.user == nil, url.password == nil, url.port == nil {
             let path = url.path
@@ -329,6 +334,8 @@ public enum CaptureInput {
         let identity = canonicalSourceIdentity(url)
         return identity.hasPrefix("bluesky:") || identity.hasPrefix("delve:")
     }
+
+    public static func isThreadsPost(_ url: URL) -> Bool { canonicalSourceIdentity(url).hasPrefix("threads:") }
 
     public static func isBlueskyPost(_ url: URL) -> Bool { canonicalSourceIdentity(url).hasPrefix("bluesky:") }
 

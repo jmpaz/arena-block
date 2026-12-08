@@ -50,7 +50,7 @@ test("a successful live comment keeps its live parent title and retained records
 test("browser preflight and batch consent no longer request unused archive access", () => {
   expect(requiredOrigins(["https://redd.it/abc"])).toEqual(["https://www.reddit.com/*"]);
   const manifest = permissionManifest("named-sources", true, []);
-  expect(manifest.optional_host_permissions).toHaveLength(12);
+  expect(manifest.optional_host_permissions).toHaveLength(13);
   expect(manifest.optional_host_permissions).not.toContain("https://arctic-shift.photon-reddit.com/*");
   expect(captureAccessScope(manifest).request.origins).not.toContain("https://arctic-shift.photon-reddit.com/*");
 });

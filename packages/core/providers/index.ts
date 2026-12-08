@@ -8,6 +8,7 @@ import { DelveProvider } from "./delve.ts";
 import { BlueskyProvider } from "./bluesky.ts";
 import { assignMediaRefs, type SocialProvider, type SourceResolutionPolicy } from "./provider.ts";
 import { XProvider } from "./x.ts";
+import { ThreadsProvider } from "./threads.ts";
 import { HackerNewsProvider } from "./hackernews.ts";
 import { LobstersProvider } from "./lobsters.ts";
 import { MastodonProvider } from "./mastodon.ts";
@@ -25,6 +26,7 @@ export class SocialResolver {
   constructor(providers?: Partial<Record<ReturnType<typeof parseSource>["provider"], SocialProvider>>,
     private readonly sourceFetcher: (input: string, init?: RequestInit) => Promise<Response> = fetch) {
     this.providers = {
+      threads: providers?.threads ?? new ThreadsProvider(),
       linkedin: providers?.linkedin ?? new LinkedInProvider(),
       substack: providers?.substack ?? new SubstackProvider(),
       arena: providers?.arena ?? new ArenaMediaProvider(),
@@ -83,6 +85,16 @@ export class SocialResolver {
       const source = parseSource(primaries[0]!.ref);
       const provider = this.providers.x;
       if (source.provider !== "x" || !(provider instanceof XProvider)) throw new Error("x.com thread import is unavailable; add posts explicitly");
+      const discovered = await provider.discoverLinear(source, signal, policy);
+      primaryPosts = discovered.posts.map((post, index) => ({ ...post, selection: {
+        role: "primary" as const, origin: post.id === discovered.seedId ? "explicit" as const : "expanded" as const,
+        ...(post.id === discovered.seedId ? { declaredIndex: primaries[0]!.declaredIndex } : {}),
+        ...(index > 0 ? { parentUri: discovered.posts[index - 1]!.canonicalUrl } : {}),
+      } }));
+    } else if (primaries.length === 1 && parseSource(primaries[0]!.ref).provider === "threads" && policy.threadExpansion === "on") {
+      const source = parseSource(primaries[0]!.ref);
+      const provider = this.providers.threads;
+      if (source.provider !== "threads" || !(provider instanceof ThreadsProvider)) throw new Error("Threads discovery is unavailable; turn thread expansion off or choose posts explicitly");
       const discovered = await provider.discoverLinear(source, signal, policy);
       primaryPosts = discovered.posts.map((post, index) => ({ ...post, selection: {
         role: "primary" as const, origin: post.id === discovered.seedId ? "explicit" as const : "expanded" as const,
@@ -159,3 +171,5 @@ export class SocialResolver {
   }
 }
 export { ArenaMediaProvider, arenaMediaPost } from "./arena-media.ts";
+
+export { ThreadsProvider, threadsPostFromPage } from "./threads.ts";

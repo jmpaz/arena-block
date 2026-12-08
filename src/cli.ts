@@ -220,7 +220,7 @@ function addCompositionOptions(command: Command, extras = true): Command {
     .option("--frame <refs>", "use source poster frames for video refs, such as 1.1,2.1")
     .option("--video <refs>", "keep moving video for refs regardless of the frame default, such as 1.1,2.1")
     .option("--video-frame-threshold <seconds>", "default to frames above this duration; 1-86400 seconds, default 1500; --video overrides it")
-    .addOption(new Option("-t, --thread-expansion", "include available x.com, Bluesky, Delvetown or Substack chains, or Forum Magnum replies").default(false, "off"))
+    .addOption(new Option("-t, --thread-expansion", "include available Threads, x.com, Bluesky, Delvetown or Substack chains, or Forum Magnum replies").default(false, "off"))
     .addOption(new Option("--no-thread-expansion").hideHelp())
     .addOption(new Option("--mosaic-layout <mode>", "balance uneven tiles (default), read in source-order rows, or keep the compact arrangement").choices(["balanced", "source-order", "compact"]))
     .option("--media-order <refs>", "set the complete tile order with refs, such as 2.1,1.2,1.1")

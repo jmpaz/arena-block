@@ -19,7 +19,7 @@
               || pkgs.lib.hasSuffix ".xcodeproj" base || pkgs.lib.hasSuffix ".xcworkspace" base);
         };
         nodeModulesHash = {
-          x86_64-linux = "sha256-cSAYJujhrxf+6WOAewcLORvybdhbqW6VSkDh2hGNOwo=";
+          x86_64-linux = "sha256-+WtUCcHOdv3c4Pt5sdIrzEbEXCnhWHbpIyv02i8JZ3c=";
           aarch64-darwin = "sha256-r9glPHmSPVZDnF6DnPYeoeKam22uwLLu1LZNd1m1VwA=";
         }.${system};
         nodeModules = pkgs.stdenvNoCC.mkDerivation {
