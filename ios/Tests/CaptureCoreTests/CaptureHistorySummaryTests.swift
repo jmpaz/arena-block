@@ -170,6 +170,50 @@ final class CaptureHistorySummaryTests: XCTestCase {
         }
     }
 
+    func testSummaryExtractsPreviewMetadataAcrossDirectAndDecodedPaths() throws {
+        var draft = CaptureDraft(accountID: 42, defaultChannel: nil, input: "https://x.com/example/status/12345")
+        draft.previewSnapshot = .init(kind: "social", url: draft.input, plan: .object([
+            "block": .object([
+                "title": .string("Post by @example"),
+                "markdown": .string("> Quoted line\n\nMain **observation** with [a link](https://example.test) *[image]*"),
+                "kind": .string("video"),
+                "selectedMedia": .array([.string("0.0"), .string("0.1")])
+            ]),
+            "sources": .array([
+                .object([
+                    "media": .array([
+                        .object([
+                            "kind": .string("video"),
+                            "posterUrl": .string("https://example.test/poster.jpg")
+                        ])
+                    ])
+                ])
+            ])
+        ]))
+        let direct = CaptureHistorySummary(draft: draft)
+        let decoded = try JSONDecoder().decode(CaptureHistorySummary.self, from: JSONEncoder().encode(draft))
+        for summary in [direct, decoded] {
+            XCTAssertEqual(summary.thumbnailURL, URL(string: "https://example.test/poster.jpg"))
+            XCTAssertEqual(summary.excerpt, "Quoted line Main observation with a link")
+            XCTAssertEqual(summary.sourceLabel, "x.com")
+            XCTAssertEqual(summary.mediaCount, 2)
+            XCTAssertTrue(summary.isVideo)
+            XCTAssertFalse(summary.isPDF)
+        }
+
+        var pdfDraft = CaptureDraft(accountID: 42, defaultChannel: nil, input: "https://arxiv.org/pdf/2501.00001")
+        pdfDraft.previewSnapshot = .init(kind: "url", url: pdfDraft.input, plan: .object([
+            "block": .object(["title": .string("Paper"), "contentType": .string("application/pdf")])
+        ]))
+        let pdfDirect = CaptureHistorySummary(draft: pdfDraft)
+        let pdfDecoded = try JSONDecoder().decode(CaptureHistorySummary.self, from: JSONEncoder().encode(pdfDraft))
+        for summary in [pdfDirect, pdfDecoded] {
+            XCTAssertTrue(summary.isPDF)
+            XCTAssertEqual(summary.sourceLabel, "PDF")
+            XCTAssertNil(summary.excerpt)
+        }
+    }
+
     private var image: JSONValue { .object(["large": .object(["url": .string("https://example.test/large.jpg")])]) }
 
     private func populatedDraft(index: Int) -> CaptureDraft {

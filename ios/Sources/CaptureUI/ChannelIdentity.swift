@@ -86,11 +86,15 @@ struct ChannelSelectionStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .padding(.vertical, 6)
-            .background(tint.opacity(configuration.isPressed ? 0.13 : selected ? 0.08 : 0))
+            .background(tint.opacity(configuration.isPressed ? 0.12 : selected ? 0.08 : 0))
             .overlay {
-                Rectangle().strokeBorder(tint.opacity(selected ? 0.55 : configuration.isPressed ? 0.30 : 0), lineWidth: 1)
+                Rectangle().strokeBorder(tint.opacity(selected ? 0.55 : configuration.isPressed ? 0.28 : 0), lineWidth: 1)
             }
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: configuration.isPressed)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.99 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.07), value: configuration.isPressed)
+            .transaction { txn in
+                if !configuration.isPressed { txn.animation = nil }
+            }
             .contentShape(Rectangle())
     }
 }

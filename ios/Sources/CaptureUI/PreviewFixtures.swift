@@ -14,6 +14,7 @@ struct PreviewFixtures {
     let draft: CaptureDraft
     let preview: CapturePreview
     let history: CaptureDraft
+    let extraHistory: [CaptureDraft]
 
     @MainActor
     init(mode: String, directory: URL) throws {
@@ -225,6 +226,46 @@ struct PreviewFixtures {
             sample.problem = "The block is available. Visual notes still needs confirmation."
             sample.deliveryState = CaptureDeliveryState(operationID: sample.id, stage: .attention, confirmedChannelIDs: [102], contentVerified: true)
         default: break
+        }
+        if mode == "history-preview" {
+            var active = CaptureDraft(accountID: account.id, defaultChannel: channels[0], input: "https://x.com/fieldnotes/status/901")
+            active.phase = .uncertain
+            active.updatedAt = Date().addingTimeInterval(-360)
+            active.titleOverride = "Notes on tactile software"
+            active.descriptionOverride = "Good tools hide controls that do not apply and reveal state without making you hunt for it."
+            active.problem = "Could not confirm save."
+            active.deliveryState = CaptureDeliveryState(operationID: active.id, stage: .attention)
+
+            var savedText = CaptureDraft(accountID: account.id, defaultChannel: channels[1], input: "https://bsky.app/profile/example.test/post/3mxfymplzic26")
+            savedText.selection.toggle(channels[2])
+            savedText.phase = .saved
+            savedText.blockID = 901
+            savedText.updatedAt = Date().addingTimeInterval(-4_200)
+            savedText.deliveryState = CaptureDeliveryState(operationID: savedText.id, stage: .done, confirmedChannelIDs: [102, 103], contentVerified: true)
+            savedText.savedBlock = .object([
+                "id": .number(901),
+                "title": .string("Designing for interruption"),
+                "content": .object(["plain": .string("Share sheets open mid-thought and close a second later. Keep the workspace calm and finish the save reliably.")])
+            ])
+
+            var savedPDF = CaptureDraft(accountID: account.id, defaultChannel: channels[2], input: "https://arxiv.org/pdf/2501.00001")
+            savedPDF.phase = .saved
+            savedPDF.blockID = 902
+            savedPDF.updatedAt = Date().addingTimeInterval(-28_000)
+            savedPDF.deliveryState = CaptureDeliveryState(operationID: savedPDF.id, stage: .done, confirmedChannelIDs: [103], contentVerified: true)
+            savedPDF.previewSnapshot = .init(kind: "url", url: savedPDF.input, plan: .object([
+                "block": .object(["title": .string("A paper about small tools"), "contentType": .string("application/pdf")])
+            ]))
+
+            var unsubmitted = CaptureDraft(accountID: account.id, defaultChannel: channels[0], input: "https://fieldnotes.substack.com/p/archive-notes")
+            unsubmitted.phase = .ready
+            unsubmitted.updatedAt = Date().addingTimeInterval(-72_000)
+            unsubmitted.titleOverride = "Archive notes"
+            unsubmitted.descriptionOverride = "Draft waiting for channel selection."
+
+            extraHistory = [unsubmitted, savedPDF, savedText, active]
+        } else {
+            extraHistory = []
         }
         draft = sample
     }

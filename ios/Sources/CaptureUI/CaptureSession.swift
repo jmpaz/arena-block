@@ -250,6 +250,9 @@ public final class CaptureSession {
             } else {
                 draft = fixture.draft; preview = ["empty", "bluesky-error", "reddit-denied", "pdf-host-confirmation"].contains(mode) ? nil : fixture.draft.pdfInput != nil ? fixture.draft.previewSnapshot : fixture.preview
                 try store.save(fixture.history, account: fixture.account.id, kind: "draft", id: fixture.history.id.uuidString)
+                for item in fixture.extraHistory {
+                    try store.save(item, account: fixture.account.id, kind: "draft", id: item.id.uuidString)
+                }
                 try store.save(fixture.draft, account: fixture.account.id, kind: "draft", id: fixture.draft.id.uuidString)
                 try store.save(CaptureWorkspace(activeDraftID: fixture.draft.id), account: fixture.account.id, kind: "workspace", id: workspaceID)
                 if mode == "queued" {
@@ -1459,6 +1462,15 @@ public final class CaptureSession {
         await delivery.resume()
         guard allowsForegroundWork(ticket) else { return }
         refreshDelivery()
+    }
+
+    @discardableResult
+    func resolveStuckCaptures() async -> Int {
+        guard !isPreviewFixture, let account else { return 0 }
+        let count = await delivery.autoRecoverInterruptedSaves(accountID: account.id, includeStaleUncertain: true)
+        await delivery.resume()
+        refreshDelivery()
+        return count
     }
 
     public func releaseForegroundAfterStorageReport() -> CaptureForegroundAdmission.Ticket? {

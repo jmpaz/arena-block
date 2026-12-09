@@ -53,6 +53,8 @@ public struct CaptureRootView: View {
     @State private var compositionPreviewTask: Task<Void, Never>?
     @State private var compositionPreviewTicket = UUID()
     @State private var expandedSourceIndex: Int?
+    @State private var showOptions = false
+    @State private var shareAutoDismissTask: Task<Void, Never>?
     @State private var pasteProblem: String?
     @State private var pickerDetent: PresentationDetent = .large
     @FocusState private var focusedField: CaptureField?
@@ -61,6 +63,12 @@ public struct CaptureRootView: View {
         self.session = session
         #if DEBUG && targetEnvironment(simulator)
         self.isExtension = isExtension || ProcessInfo.processInfo.environment["CAPTURE_UI_PRESENTATION"] == "share"
+        if ProcessInfo.processInfo.environment["CAPTURE_UI_INITIAL_TAB"] == "history" {
+            _tab = State(initialValue: .history)
+        }
+        if ProcessInfo.processInfo.environment["CAPTURE_UI_OPEN_PICKER"] == "1" {
+            _channels = State(initialValue: true)
+        }
         #else
         self.isExtension = isExtension
         #endif
@@ -112,7 +120,7 @@ public struct CaptureRootView: View {
                 }
             }
         }
-        .tint(.accentColor)
+        .tint(.primary)
         .preferredColorScheme(fixtureColorScheme)
         .fileImporter(isPresented: $importingPDF, allowedContentTypes: [.pdf]) { result in
             do {
@@ -242,6 +250,24 @@ public struct CaptureRootView: View {
                 set: { session.canExpandAtprotoThread ? session.setAtprotoThreadExpansion($0) : session.setLinearThreadImport($0) })
     }
 
+    private var hasSecondaryOptions: Bool {
+        guard session.draft?.isPlacementOnly != true else { return false }
+        let hasQuotes = session.preview?.hasQuotes == true
+        let hasParents = session.preview?.hasParentContext == true
+        let hasAudio = soundtrackChoices.count > 1
+        let hasSourceOverride = session.preview?.kind == "url" && session.draft?.pdfInput == nil
+        return hasQuotes || hasParents || hasAudio || hasSourceOverride || canOfferCompositionPreview
+    }
+
+    private var optionsSummary: String? {
+        var parts: [String] = []
+        if let depth = session.draft?.quoteDepth { parts.append(depth.title) }
+        if let depth = session.draft?.parentDepth, depth != .levels(0) { parts.append("Parents: \(depth.title)") }
+        if effectiveSoundtrackChoice != "auto" { parts.append("Audio: \(effectiveSoundtrackChoice.capitalized)") }
+        if session.draft?.sourceURLOverride?.isEmpty == false { parts.append("Custom link") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     private var composer: some View {
       ScrollViewReader { scrollProxy in
         Form {
@@ -275,7 +301,7 @@ public struct CaptureRootView: View {
                   Section {
                     ForEach(session.sourceRows.indices, id: \.self) { index in
                         sourcePostRow(at: index)
-                        .listRowInsets(EdgeInsets(top: session.sourceRows.count == 1 ? 12 : 6,
+                        .listRowInsets(EdgeInsets(top: session.sourceRows.count == 1 ? 8 : 6,
                                                   leading: 16, bottom: 6, trailing: 16))
                         .swipeActions {
                             Button("Remove", role: .destructive) { session.removeSource(at: index); expandedSourceIndex = nil }
@@ -291,7 +317,7 @@ public struct CaptureRootView: View {
                     }
                     if !destinationsLocked { destinationRow }
                     if [.preparing, .failed].contains(session.draft?.phase ?? .editing) { sourceReadingRow }
-                }
+                  }
                 }
                 if !destinationsLocked && session.draft?.blockID != nil {
                     Section { destinationRow }
@@ -304,68 +330,43 @@ public struct CaptureRootView: View {
                         BlockContentView(block: block)
                       } else {
                         VStack(alignment: .leading, spacing: 14) {
-                        TextField("Title", text: Binding(get: { session.editorTitle }, set: session.setTitle), axis: .vertical)
-                            .font(.title3.weight(.semibold)).lineLimit(1...5)
-                            .accessibilityLabel("Block title").accessibilityIdentifier("capture.title")
-                            .focused($focusedField, equals: .title).disabled(locked)
-                            .listRowSeparator(.hidden)
-                        if let preview = session.preview, let path = preview.pdfPath {
-                            Button {
-                                pdfPreviewURL = URL(fileURLWithPath: path)
-                            } label: {
-                                Label("Preview PDF\(preview.pdfPageCount.map { " · \($0) pages" } ?? "")", systemImage: "doc.richtext")
+                            TextField("Title", text: Binding(get: { session.editorTitle }, set: session.setTitle), axis: .vertical)
+                                .font(.title3.weight(.semibold)).lineLimit(1...5)
+                                .accessibilityLabel("Block title").accessibilityIdentifier("capture.title")
+                                .focused($focusedField, equals: .title).disabled(locked)
+                                .listRowSeparator(.hidden)
+                            if let preview = session.preview, let path = preview.pdfPath {
+                                Button {
+                                    pdfPreviewURL = URL(fileURLWithPath: path)
+                                } label: {
+                                    Label("Preview PDF\(preview.pdfPageCount.map { " · \($0) pages" } ?? "")", systemImage: "doc.richtext")
+                                }
+                                .accessibilityIdentifier("capture.pdf-preview")
+                                .buttonStyle(.borderless)
                             }
-                            .accessibilityIdentifier("capture.pdf-preview")
-                            .buttonStyle(.borderless)
-                        }
-                        if session.preview?.kind == "url", session.draft?.pdfInput == nil {
-                            DisclosureGroup("Source link") {
-                                TextField("Use original URL", text: Binding(get: { session.draft?.sourceURLOverride ?? "" }, set: session.setSourceURL))
-                                    .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                                    .accessibilityLabel("Source URL override")
-                                    .accessibilityIdentifier("capture.source-override")
-                                    .focused($focusedField, equals: .sourceOverride)
-                                    .disabled(locked)
-                                Text("Leave empty to use the captured URL.").font(.footnote).foregroundStyle(.secondary)
+                            if let original = session.draft?.pdfInput?.originalURL, let url = URL(string: original) {
+                                Link("Open original link", destination: url).accessibilityIdentifier("capture.pdf-original-link")
+                            } else if let preview = session.preview {
+                                if preview.plan?["block"]?["contentType"] == .string("application/pdf"),
+                                   session.draft?.sourceURLOverride?.isEmpty == false,
+                                   let pdf = URL(string: session.draft?.pdfInput?.originalURL ?? preview.url) {
+                                    Link("Open PDF", destination: pdf).accessibilityIdentifier("capture.pdf-link")
+                                }
                             }
-                        }
-                        if let original = session.draft?.pdfInput?.originalURL, let url = URL(string: original) {
-                            Link("Open original link", destination: url).accessibilityIdentifier("capture.pdf-original-link")
-                        } else if let preview = session.preview {
-                            if preview.plan?["block"]?["contentType"] == .string("application/pdf"),
-                               session.draft?.sourceURLOverride?.isEmpty == false,
-                               let pdf = URL(string: session.draft?.pdfInput?.originalURL ?? preview.url) {
-                                Link("Open PDF", destination: pdf).accessibilityIdentifier("capture.pdf-link")
+                            if let plan = session.preview?.plan,
+                               plan["sources"]?.array.first?["provider"]?.string == "soundcloud" {
+                                SoundCloudSourceView(plan: plan).listRowSeparator(.hidden)
                             }
-                        }
-                        if let plan = session.preview?.plan,
-                           plan["sources"]?.array.first?["provider"]?.string == "soundcloud" {
-                            SoundCloudSourceView(plan: plan).listRowSeparator(.hidden)
-                        }
-                        if session.sourceRows.count == 1 && session.preview?.media.isEmpty == false && singleImageChoice == nil {
-                            CaptureMediaSelection(session: session, locked: locked)
+                            if session.preview?.media.isEmpty == false && singleImageChoice == nil {
+                                CaptureMediaSelection(session: session, locked: locked)
+                                    .listRowSeparator(.hidden)
+                            }
+                            CaptureMosaicLayoutSelection(session: session).disabled(locked)
                                 .listRowSeparator(.hidden)
                         }
-                        CaptureMosaicLayoutSelection(session: session).disabled(locked)
-                            .listRowSeparator(.hidden)
-                        if soundtrackChoices.count > 1 {
-                            Picker("Audio", selection: Binding(get: { effectiveSoundtrackChoice }, set: session.setAudio)) {
-                                Text("Auto").tag("auto")
-                                Text("Mix").tag("mix")
-                                ForEach(soundtrackChoices) { choice in Text(choice.label).tag(choice.id) }
-                            }
-                            .accessibilityIdentifier("capture.audio-choice")
-                            .disabled(locked)
-                        }
-                        if canOfferCompositionPreview {
-                            compositionPreviewControls
-                                .listRowSeparator(.hidden)
-                        }
-                        if session.preview?.media.isEmpty == false {
-                            descriptionEditor
-                        }
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                            .listRowSeparator(.hidden)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .listRowSeparator(.hidden)
+
                         if let url = displayedMediaURL {
                             ZStack(alignment: .topTrailing) {
                                 CaptureMediaView(url: url, isVideo: url == session.renderURL && session.renderIsVideo)
@@ -379,46 +380,81 @@ public struct CaptureRootView: View {
                             .listRowInsets(EdgeInsets())
                             .listRowSeparator(.hidden)
                         }
-                        if let preview = session.preview, preview.hasParentContext {
-                            Picker("Parent depth", selection: Binding(get: { session.draft?.parentDepth ?? .levels(0) }, set: session.setParentDepth)) {
-                                Text("Selected comment only").tag(CaptureQuoteDepth.levels(0))
-                                ForEach(1...8, id: \.self) { depth in
-                                    Text(CaptureQuoteDepth.levels(depth).title).tag(CaptureQuoteDepth.levels(depth))
-                                }
-                                Text("All available (up to 8)").tag(CaptureQuoteDepth.full)
-                            }.pickerStyle(.menu).disabled(locked)
-                                .accessibilityIdentifier("capture.parent-depth")
-                            Picker("Parent presentation", selection: Binding(get: { session.draft?.parentStyle ?? .flat }, set: session.setParentStyle)) {
-                                Text(CaptureParentStyle.flat.title).tag(CaptureParentStyle.flat)
-                                Text(CaptureParentStyle.quote.title).tag(CaptureParentStyle.quote)
-                            }.pickerStyle(.menu).disabled(locked)
-                                .accessibilityIdentifier("capture.parent-style")
-                            if let note = preview.parentContextNote {
-                                Text(note).font(.footnote).foregroundStyle(.secondary)
-                            }
-                        }
-                        if let preview = session.preview, preview.hasQuotes {
-                            Picker("Quotes", selection: Binding(get: { session.draft?.quoteDepth ?? .levels(2) }, set: session.setQuoteDepth)) {
-                                ForEach(0...max(2, preview.availableQuoteDepth), id: \.self) { depth in
-                                    Text(CaptureQuoteDepth.levels(depth).title).tag(CaptureQuoteDepth.levels(depth))
-                                }
-                                Text(CaptureQuoteDepth.full.title).tag(CaptureQuoteDepth.full)
-                            }.pickerStyle(.menu).disabled(locked)
-                                .accessibilityIdentifier("capture.quote-depth")
-                            Picker("Quoted author", selection: Binding(get: { session.draft?.quoteAuthorLink }, set: session.setQuoteAuthorLink)) {
-                                Text("Keep current style").tag(CaptureQuoteAuthorLink?.none)
-                                Text(CaptureQuoteAuthorLink.source.title).tag(CaptureQuoteAuthorLink?.some(.source))
-                                Text(CaptureQuoteAuthorLink.plain.title).tag(CaptureQuoteAuthorLink?.some(.plain))
-                            }.pickerStyle(.menu).disabled(locked)
-                                .accessibilityIdentifier("capture.quote-author-link")
-                            Text("Links open the quoted post. Edited text is kept.")
-                                .font(.footnote).foregroundStyle(.secondary)
-                        }
+
                         if session.preview?.plan?["block"]?["kind"]?.string == "text",
                            let content = session.preview?.plan?["block"]?["markdown"]?.string, !content.isEmpty {
                             CaptureTextView(text: content)
                         }
-                        if session.preview?.media.isEmpty != false { descriptionEditor }
+
+                        descriptionEditor
+
+                        if hasSecondaryOptions {
+                            DisclosureGroup(isExpanded: $showOptions) {
+                                if session.preview?.kind == "url", session.draft?.pdfInput == nil {
+                                    TextField("Source URL override", text: Binding(get: { session.draft?.sourceURLOverride ?? "" }, set: session.setSourceURL))
+                                        .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                                        .accessibilityLabel("Source URL override")
+                                        .accessibilityIdentifier("capture.source-override")
+                                        .focused($focusedField, equals: .sourceOverride)
+                                        .disabled(locked)
+                                }
+                                if soundtrackChoices.count > 1 {
+                                    Picker("Audio", selection: Binding(get: { effectiveSoundtrackChoice }, set: session.setAudio)) {
+                                        Text("Auto").tag("auto")
+                                        Text("Mix").tag("mix")
+                                        ForEach(soundtrackChoices) { choice in Text(choice.label).tag(choice.id) }
+                                    }
+                                    .accessibilityIdentifier("capture.audio-choice")
+                                    .disabled(locked)
+                                }
+                                if canOfferCompositionPreview {
+                                    compositionPreviewControls
+                                }
+                                if let preview = session.preview, preview.hasParentContext {
+                                    Picker("Parent depth", selection: Binding(get: { session.draft?.parentDepth ?? .levels(0) }, set: session.setParentDepth)) {
+                                        Text("Selected comment only").tag(CaptureQuoteDepth.levels(0))
+                                        ForEach(1...8, id: \.self) { depth in
+                                            Text(CaptureQuoteDepth.levels(depth).title).tag(CaptureQuoteDepth.levels(depth))
+                                        }
+                                        Text("All available (up to 8)").tag(CaptureQuoteDepth.full)
+                                    }.pickerStyle(.menu).disabled(locked)
+                                        .accessibilityIdentifier("capture.parent-depth")
+                                    Picker("Parent presentation", selection: Binding(get: { session.draft?.parentStyle ?? .flat }, set: session.setParentStyle)) {
+                                        Text(CaptureParentStyle.flat.title).tag(CaptureParentStyle.flat)
+                                        Text(CaptureParentStyle.quote.title).tag(CaptureParentStyle.quote)
+                                    }.pickerStyle(.menu).disabled(locked)
+                                        .accessibilityIdentifier("capture.parent-style")
+                                    if let note = preview.parentContextNote {
+                                        Text(note).font(.footnote).foregroundStyle(.secondary)
+                                    }
+                                }
+                                if let preview = session.preview, preview.hasQuotes {
+                                    Picker("Quotes", selection: Binding(get: { session.draft?.quoteDepth ?? .levels(2) }, set: session.setQuoteDepth)) {
+                                        ForEach(0...max(2, preview.availableQuoteDepth), id: \.self) { depth in
+                                            Text(CaptureQuoteDepth.levels(depth).title).tag(CaptureQuoteDepth.levels(depth))
+                                        }
+                                        Text(CaptureQuoteDepth.full.title).tag(CaptureQuoteDepth.full)
+                                    }.pickerStyle(.menu).disabled(locked)
+                                        .accessibilityIdentifier("capture.quote-depth")
+                                    Picker("Quoted author", selection: Binding(get: { session.draft?.quoteAuthorLink }, set: session.setQuoteAuthorLink)) {
+                                        Text("Keep current style").tag(CaptureQuoteAuthorLink?.none)
+                                        Text(CaptureQuoteAuthorLink.source.title).tag(CaptureQuoteAuthorLink?.some(.source))
+                                        Text(CaptureQuoteAuthorLink.plain.title).tag(CaptureQuoteAuthorLink?.some(.plain))
+                                    }.pickerStyle(.menu).disabled(locked)
+                                        .accessibilityIdentifier("capture.quote-author-link")
+                                }
+                            } label: {
+                                HStack {
+                                    Text("Options").font(.subheadline)
+                                    Spacer()
+                                    if let summary = optionsSummary {
+                                        Text(summary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                }
+                            }
+                            .accessibilityIdentifier("capture.options")
+                        }
+
                         if let note = session.preview?.threadCoverageNote {
                             Text(note).font(.footnote).foregroundStyle(.secondary)
                                 .accessibilityIdentifier("capture.thread-coverage")
@@ -428,7 +464,7 @@ public struct CaptureRootView: View {
                            let source = URL(string: raw), ["http", "https"].contains(source.scheme?.lowercased() ?? "") {
                             Link(destination: source) {
                                 Label("Source · \(source.host ?? "Link")", systemImage: "arrow.up.right")
-                                    .font(.subheadline.weight(.medium)).foregroundStyle(.primary)
+                                    .font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                             .tint(.primary)
@@ -453,17 +489,18 @@ public struct CaptureRootView: View {
                         if session.draft?.phase == .uncertain {
                             Text("The save may have reached Are.na. Check these channels before trying again.").font(.callout)
                             ForEach(session.draft?.selection.channels ?? []) { channel in Link(channel.label, destination: channel.url) }
-                            Button("I checked Are.na…") { retryConfirmation = true }
+                            Button("Resolve now") { Task { _ = await session.resolveStuckCaptures() } }
+                            Button("Save again…") { retryConfirmation = true }
                         }
                     }
                 }
             }
         }
-        .listSectionSpacing(24)
+        .listSectionSpacing(16)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: session.draft?.phase)
-        .contentMargins(.top, 24, for: .scrollContent)
+        .contentMargins(.top, isExtension ? 8 : 16, for: .scrollContent)
         .navigationTitle("Capture")
-        .navigationBarTitleDisplayMode(dynamicTypeSize.isAccessibilitySize ? .inline : .large)
+        .navigationBarTitleDisplayMode(isExtension || dynamicTypeSize.isAccessibilitySize ? .inline : .large)
         .scrollDismissesKeyboard(.interactively)
         .toolbar {
             ToolbarItemGroup(placement: .keyboard) {
@@ -477,25 +514,23 @@ public struct CaptureRootView: View {
                 } else if session.isResumingHistory {
                     Button("Cancel") { session.cancelHistoryResume() }.disabled(session.busy)
                         .accessibilityIdentifier("capture.cancel-history")
-                } else if isExtension { Button("Close") { completion?() } }
+                } else if isExtension { Button("Close") { shareAutoDismissTask?.cancel(); completion?() } }
             }
             ToolbarItem(placement: .topBarLeading) {
-                if !isExtension {
+                if !isExtension && session.draft?.hasDraftContent == true {
                     Button {
-                        focusedField = nil; channels = false; savedNotice = nil
+                        focusedField = nil; channels = false; savedNotice = nil; showOptions = false
                         session.newCapture()
                     } label: { Image(systemName: "plus") }
-                        .disabled(session.busy || session.draft?.hasDraftContent != true)
+                        .disabled(session.busy)
                         .accessibilityLabel("New capture")
                         .accessibilityHint("Keep this capture and start with an empty link")
                         .accessibilityIdentifier("capture.new")
                 }
             }
             ToolbarItemGroup(placement: .confirmationAction) {
-                if session.draft?.isCanceled == true {
-                    if isExtension { Button("Done") { completion?() } }
-                } else if session.draft?.phase == .saved {
-                    if isExtension { Button("Done") { completion?() } }
+                if session.draft?.isCanceled == true || session.draft?.phase == .saved {
+                    if isExtension { Button("Done") { shareAutoDismissTask?.cancel(); completion?() } }
                 } else if continuableSubmission != nil {
                     Button("Continue") {
                         continuationRequest = continuableSubmission
@@ -503,9 +538,9 @@ public struct CaptureRootView: View {
                     }
                         .accessibilityLabel("Continue save")
                         .accessibilityIdentifier("capture.toolbar.continue")
-                    if isExtension { Button("Done") { completion?() } }
+                    if isExtension { Button("Done") { shareAutoDismissTask?.cancel(); completion?() } }
                 } else if pending {
-                    if let current = session.draft, session.canCheck(current.id), current.deliveryState?.preparationFailureStage == nil {
+                    if !isExtension, let current = session.draft, session.canCheck(current.id), current.deliveryState?.preparationFailureStage == nil {
                         if current.deliveryState?.stopRequested == true {
                             Button("Stopping…") { }.disabled(true)
                         } else {
@@ -514,11 +549,17 @@ public struct CaptureRootView: View {
                                 .accessibilityIdentifier("capture.toolbar.stop")
                         }
                     }
-                    if isExtension { Button("Done") { completion?() } }
+                    if isExtension { Button("Done") { shareAutoDismissTask?.cancel(); completion?() } }
                 } else {
                     Button(session.isAddingPlacements ? "Apply" : "Save") {
                         focusedField = nil
-                        Task { await session.save() }
+                        Task {
+                            let submitted = await session.save()
+                            if submitted, isExtension {
+                                UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.35)
+                                scheduleShareAutoDismiss()
+                            }
+                        }
                     }
                         .fontWeight(.semibold)
                         .foregroundStyle(destinationsLocked || !session.canSubmitCapture ? Color.primary.opacity(0.3) : Color.primary)
@@ -527,7 +568,11 @@ public struct CaptureRootView: View {
             }
         }
         .sheet(isPresented: $channels) {
-            NavigationStack { ChannelPicker(session: session, onClose: { channels = false }) }
+            NavigationStack {
+                ChannelPicker(session: session, onClose: { channels = false }, onSaved: {
+                    if isExtension { scheduleShareAutoDismiss() }
+                })
+            }
                 .presentationDetents(availablePickerDetents, selection: $pickerDetent)
                 .presentationBackground(Color(uiColor: .systemBackground))
                 .presentationDragIndicator(.visible)
@@ -550,7 +595,7 @@ public struct CaptureRootView: View {
         .task(id: savedNotice?.id) {
             guard savedNotice != nil, !UIAccessibility.isVoiceOverRunning,
                   !UIAccessibility.isSwitchControlRunning else { return }
-            try? await Task.sleep(for: .seconds(5))
+            try? await Task.sleep(for: .seconds(4))
             guard !Task.isCancelled, !UIAccessibility.isVoiceOverRunning,
                   !UIAccessibility.isSwitchControlRunning else { return }
             savedNotice = nil
@@ -572,6 +617,16 @@ public struct CaptureRootView: View {
             }
         }
       }
+    }
+
+    private func scheduleShareAutoDismiss() {
+        shareAutoDismissTask?.cancel()
+        shareAutoDismissTask = Task { @MainActor in
+            // Hold briefly (<= 1s) so confirmation is visible before returning to host app.
+            try? await Task.sleep(for: .milliseconds(850))
+            guard !Task.isCancelled else { return }
+            completion?()
+        }
     }
 
     @ViewBuilder
@@ -668,7 +723,7 @@ public struct CaptureRootView: View {
             .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 16))
     }
 
-    private var sourcePasteButton: some View {
+    private func sourcePasteButton(at index: Int) -> some View {
         SourcePasteControl { value in
             guard let links = CaptureInput.pasteableSourceText(value) else {
                 pasteProblem = "No supported link on the clipboard"
@@ -677,8 +732,9 @@ public struct CaptureRootView: View {
                 return
             }
             pasteProblem = nil
-            session.setInput(links)
-            UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.4)
+            if index == 0 && session.sourceRows.count == 1 { session.setInput(links) }
+            else { session.replaceSource(at: index, with: links) }
+            UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.28)
         }
         .fixedSize()
         .accessibilityLabel("Paste link")
@@ -720,14 +776,11 @@ public struct CaptureRootView: View {
     }
 
     private func sourcePostDetails(at index: Int) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if session.sourceRows.count == 1 {
-                Text(session.draft?.pdfInput != nil ? "Source link" : "Link").font(.subheadline.weight(.medium)).foregroundStyle(.primary)
-                    .accessibilityIdentifier("capture.source.label")
-                    .accessibilityHidden(true) // The field already announces its descriptive Link label.
-            }
+        let rowText = session.sourceRows.indices.contains(index) ? session.sourceRows[index] : ""
+        let isEmptyRow = rowText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return VStack(alignment: .leading, spacing: 10) {
             sourceControlLayout {
-                TextField("Enter a link", text: Binding(
+                TextField(session.draft?.pdfInput != nil ? "Source link" : "Enter a link", text: Binding(
                     get: {
                         let rows = session.sourceRows
                         guard rows.indices.contains(index) else { return "" }
@@ -735,13 +788,27 @@ public struct CaptureRootView: View {
                     },
                     set: { session.replaceSource(at: index, with: $0) }), axis: .vertical)
                     .font(.subheadline).foregroundStyle(.primary)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? 1...3 : 1...2)
                     .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .accessibilityLabel("Source post \(index + 1) link")
                     .accessibilityIdentifier("capture.source.\(index + 1)")
                     .focused($focusedField, equals: .source(index))
-                if index == 0, session.sourceRows.first?.isEmpty == true { sourcePasteButton }
+                if isEmptyRow {
+                    sourcePasteButton(at: index)
+                } else if session.sourceRows.count == 1 && !locked {
+                    Button {
+                        showOptions = false
+                        session.setInput("")
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.body)
+                            .foregroundStyle(.tertiary)
+                            .frame(width: 32, height: 32)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear link")
+                }
             }
             if index == 0, let pasteProblem {
                 Text(pasteProblem).font(.footnote).foregroundStyle(.secondary)
@@ -787,8 +854,10 @@ public struct CaptureRootView: View {
         importingPDF = true
     }
 
+    @ViewBuilder
     private var sourceExtras: some View {
-        sourceControlLayout {
+        let firstEmpty = session.sourceRows.count == 1 && session.sourceRows.first?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
+        Group {
           if let pdf = session.draft?.pdfInput {
             VStack(alignment: .leading, spacing: 8) {
                 Label(pdf.filename, systemImage: "doc.richtext").lineLimit(2)
@@ -801,50 +870,57 @@ public struct CaptureRootView: View {
                     Button("Remove PDF", role: .destructive) { session.removePDFFile() }.disabled(locked)
                 }
             }
-          } else {
-            Button {
-                session.addSource()
-                expandedSourceIndex = session.sourceRows.count - 1
-                focusedField = .source(session.sourceRows.count - 1)
-            } label: {
-                Label("Add post", systemImage: "plus")
+            .padding(.vertical, 4)
+          } else if firstEmpty {
+            Button { beginPDFImport() } label: {
+                Label("Import PDF", systemImage: "doc.badge.plus")
                     .labelStyle(.titleAndIcon)
-                    .fixedSize(horizontal: true, vertical: true)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                    .contentShape(Rectangle())
             }
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-            .disabled(locked || session.sourceRows.count >= 20 || session.sourceRows.last?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)
-            .accessibilityIdentifier("capture.source.add")
-            if session.sourceRows.count == 1 {
-                Button { beginPDFImport() } label: { Label("Import PDF", systemImage: "doc.badge.plus") }
-                    .frame(minHeight: 44).disabled(locked).accessibilityIdentifier("capture.pdf-import")
-            }
-            if session.canExpandForumMagnumComment {
-                if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 8) }
-                Picker("Comment context", selection: Binding(
-                    get: { session.forumMagnumExpansion },
-                    set: { session.setForumMagnumExpansion($0) })) {
-                    Text("Selected only").tag(CaptureThreadExpansion.off)
-                    Text("With parents").tag(CaptureThreadExpansion.auto)
-                    Text("Nearby replies").tag(CaptureThreadExpansion.on)
+            .disabled(locked)
+            .accessibilityIdentifier("capture.pdf-import")
+          } else {
+            sourceControlLayout {
+                Button {
+                    session.addSource()
+                    expandedSourceIndex = session.sourceRows.count - 1
+                    focusedField = .source(session.sourceRows.count - 1)
+                } label: {
+                    Label("Add post", systemImage: "plus")
+                        .labelStyle(.titleAndIcon)
+                        .fixedSize(horizontal: true, vertical: true)
                 }
-                .accessibilityIdentifier("capture.comment-context")
-                .accessibilityHint("Parents are limited to six. Nearby replies include up to eight direct replies and same-author continuations.")
-                .disabled(locked)
-            } else if session.canImportLinearThread || session.canExpandAtprotoThread {
-                if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 8) }
-                Toggle("Import thread", isOn: threadBinding)
-                    .fixedSize(horizontal: dynamicTypeSize.isAccessibilitySize ? false : true, vertical: false)
-                    .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil, alignment: .leading)
-                    .accessibilityIdentifier("capture.thread-import")
+                .frame(minHeight: 40)
+                .contentShape(Rectangle())
+                .disabled(locked || session.sourceRows.count >= 20 || session.sourceRows.last?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)
+                .accessibilityIdentifier("capture.source.add")
+                if session.canExpandForumMagnumComment {
+                    if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 8) }
+                    Picker("Comment context", selection: Binding(
+                        get: { session.forumMagnumExpansion },
+                        set: { session.setForumMagnumExpansion($0) })) {
+                        Text("Selected only").tag(CaptureThreadExpansion.off)
+                        Text("With parents").tag(CaptureThreadExpansion.auto)
+                        Text("Nearby replies").tag(CaptureThreadExpansion.on)
+                    }
+                    .accessibilityIdentifier("capture.comment-context")
+                    .accessibilityHint("Parents are limited to six. Nearby replies include up to eight direct replies and same-author continuations.")
                     .disabled(locked)
+                } else if session.canImportLinearThread || session.canExpandAtprotoThread {
+                    if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 8) }
+                    Toggle("Import thread", isOn: threadBinding)
+                        .fixedSize(horizontal: !dynamicTypeSize.isAccessibilitySize, vertical: true)
+                        .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil, alignment: .leading)
+                        .accessibilityIdentifier("capture.thread-import")
+                        .disabled(locked)
+                }
             }
           }
         }
         .buttonStyle(.borderless)
         .font(.subheadline)
         .foregroundStyle(.primary)
-        .frame(minHeight: 44)
         .textCase(nil)
         .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
         .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
@@ -1172,10 +1248,17 @@ public struct CaptureRootView: View {
     private func acknowledgeSave() {
         guard session.foregroundWorkTicket != nil, !isExtension, !session.busy, !session.isAddingPlacements,
               let result = session.draft, !result.isCanceled, result.phase == .saved, result.blockID != nil else { return }
-        if session.newCapture() {
-            savedNotice = result
-            if UIAccessibility.isVoiceOverRunning {
-                UIAccessibility.post(notification: .announcement, argument: "Saved to Are.na")
+        let savedID = result.id
+        Task { @MainActor in
+            // Hold briefly on the saved block so confirmation registers before resetting.
+            try? await Task.sleep(for: .milliseconds(1400))
+            guard !Task.isCancelled, !isExtension, !session.busy, !session.isAddingPlacements,
+                  session.draft?.id == savedID, session.draft?.phase == .saved else { return }
+            if session.newCapture() {
+                savedNotice = result
+                if UIAccessibility.isVoiceOverRunning {
+                    UIAccessibility.post(notification: .announcement, argument: "Saved to Are.na")
+                }
             }
         }
     }

@@ -33,6 +33,7 @@ struct ChannelPicker: View {
     @Bindable var session: CaptureSession
     var choosingDefault = false
     var onClose: (() -> Void)?
+    var onSaved: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @State private var scope = SearchScope.my
@@ -55,10 +56,11 @@ struct ChannelPicker: View {
     @State private var indexProblem: String?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
-    init(session: CaptureSession, choosingDefault: Bool = false, onClose: (() -> Void)? = nil) {
+    init(session: CaptureSession, choosingDefault: Bool = false, onClose: (() -> Void)? = nil, onSaved: (() -> Void)? = nil) {
         self.session = session
         self.choosingDefault = choosingDefault
         self.onClose = onClose
+        self.onSaved = onSaved
         _local = State(initialValue: session.recent)
         _results = State(initialValue: ChannelSearch.retainedBrowse(session.cached, accountID: session.account?.id, excluding: session.recent))
     }
@@ -100,7 +102,11 @@ struct ChannelPicker: View {
         Task {
             let id = session.draft?.id
             let submitted = await session.save()
-            if submitted, let id, session.hasDurableSubmission(id) { closePicker() }
+            if submitted, let id, session.hasDurableSubmission(id) {
+                UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.35)
+                closePicker()
+                onSaved?()
+            }
         }
     }
 
@@ -164,7 +170,6 @@ struct ChannelPicker: View {
                     }
                 }
             }
-            if let problem = session.problem { Text(problem).font(.footnote).foregroundStyle(.secondary) }
             if indexingChannels { Text("Updating on-device channel search…").font(.footnote).foregroundStyle(.secondary) }
             if let indexProblem { Text(indexProblem).font(.footnote).foregroundStyle(.secondary) }
         }
@@ -307,6 +312,8 @@ struct ChannelPicker: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(Color(uiColor: .systemBackground))
+        .toolbarBackground(.visible, for: .navigationBar)
+        .toolbarBackground(Color(uiColor: .systemBackground), for: .navigationBar)
         .safeAreaInset(edge: .top, spacing: 0) {
             if !choosingDefault {
                 PickerBlockPreview(session: session)
@@ -409,6 +416,7 @@ struct ChannelPicker: View {
         }
         .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 20))
         .listRowSeparator(.hidden)
+        .listRowBackground(Color(uiColor: .systemBackground))
         .onAppear {
             if !showSelected && results.suffix(5).contains(where: { $0.id == channel.id }) { fetchNextPage() }
         }
@@ -464,15 +472,14 @@ struct ChannelPicker: View {
         }
         session.toggle(channel)
         if (session.draft?.selection.contains(channel) == true) != isSelected {
-            UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.4)
+            UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.28)
         }
     }
 
-    // Build the offline index only while the picker is open. Each page is
-    // committed independently so cancellation, offline use and rate limits
-    // leave already received channels available.
+    // Build the on-device index while the picker is open so local search matches
+    // across all owned channels even before network search returns.
     private func indexOwnedChannels() async {
-        guard let account = session.account, !account.supportsSearch, let api = session.api else { return }
+        guard let account = session.account, let api = session.api else { return }
         defer { indexingChannels = false }
         do {
             try await ChannelIndex.sync(
@@ -483,7 +490,11 @@ struct ChannelPicker: View {
                 onPage: { session.cached = $0 }
             )
         } catch is CancellationError { }
-        catch { indexProblem = "On-device channel search may be incomplete. Reopen the picker to retry. " + error.localizedDescription }
+        catch {
+            if !account.supportsSearch {
+                indexProblem = "On-device channel search may be incomplete. Reopen the picker to retry. " + error.localizedDescription
+            }
+        }
     }
 
     private func fetchNextPage() {

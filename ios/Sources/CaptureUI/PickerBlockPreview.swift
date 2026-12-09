@@ -23,7 +23,10 @@ struct PickerBlockPreview: View {
     }
 
     private var excerpt: String {
-        let text = session.editorDescription
+        let raw = session.editorDescription.isEmpty
+            ? (session.preview?.plan?["block"]?["markdown"]?.string ?? "")
+            : session.editorDescription
+        let text = raw
             .replacingOccurrences(of: #"(?m)^\s*>\s*"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"\[([^\]]+)\]\([^)]+\)"#, with: "$1", options: .regularExpression)
             .replacingOccurrences(of: #"[`*_]"#, with: "", options: .regularExpression)

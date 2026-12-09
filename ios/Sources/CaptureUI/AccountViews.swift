@@ -1,6 +1,7 @@
 #if os(iOS)
 import AuthenticationServices
 import CaptureCore
+import ImageIO
 import SwiftUI
 import UIKit
 
@@ -211,6 +212,13 @@ struct SettingsView: View {
     }
 }
 
+private enum HistoryFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case saved = "Saved"
+    case drafts = "Drafts"
+    var id: String { rawValue }
+}
+
 struct DraftsView: View {
     @Bindable var session: CaptureSession
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -226,14 +234,31 @@ struct DraftsView: View {
     @State private var hasMore = false
     @State private var problem: String?
     @State private var query = ""
+    @State private var filter: HistoryFilter = .all
+    @State private var resolvingActive = false
 
     private func matches(_ draft: CaptureHistorySummary) -> Bool {
-        query.isEmpty || draft.title.localizedStandardContains(query) || draft.input.localizedStandardContains(query)
+        query.isEmpty
+            || draft.title.localizedStandardContains(query)
+            || draft.input.localizedStandardContains(query)
+            || (draft.excerpt?.localizedStandardContains(query) == true)
+            || (draft.sourceLabel?.localizedStandardContains(query) == true)
             || draft.selection.channels.contains { $0.label.localizedStandardContains(query) }
     }
 
     private var visible: [CaptureHistorySummary] { captures.filter(matches) }
     private var visibleActive: [CaptureHistorySummary] { activeCaptures.filter(matches) }
+    private var visibleSaved: [CaptureHistorySummary] { visible.filter { !$0.isDraftCapture && !$0.isCanceled } }
+    private var visibleDrafts: [CaptureHistorySummary] { visible.filter { $0.isDraftCapture } }
+    private var visibleCanceled: [CaptureHistorySummary] { visible.filter { $0.isCanceled } }
+
+    private var filteredEmpty: Bool {
+        switch filter {
+        case .all: visible.isEmpty && visibleActive.isEmpty
+        case .saved: visibleSaved.isEmpty
+        case .drafts: visibleDrafts.isEmpty && visibleActive.isEmpty
+        }
+    }
 
     var body: some View {
         List {
@@ -242,26 +267,68 @@ struct DraftsView: View {
                 Button("Try again") { reload() }
             } else if captures.isEmpty && activeCaptures.isEmpty {
                 ContentUnavailableView("No captures yet", systemImage: "clock")
-            } else if visible.isEmpty && visibleActive.isEmpty { ContentUnavailableView.search(text: query) }
-            else {
-                if !visibleActive.isEmpty || hasMoreActive {
-                    Section {
-                        captureRows(visibleActive)
-                        if hasMoreActive { Button("Load more active captures") { activeLimit += 100; reload() } }
-                    } header: { Text("Active captures") } footer: {
-                        Text("Swipe to cancel a save. Confirmed blocks and channels stay on Are.na.")
+            } else {
+                Section {
+                    Picker("Filter", selection: $filter) {
+                        ForEach(HistoryFilter.allCases) { option in
+                            Text(option.rawValue).tag(option)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityIdentifier("history.filter")
+                }
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+
+                if filteredEmpty {
+                    if !query.isEmpty {
+                        ContentUnavailableView.search(text: query)
+                    } else {
+                        ContentUnavailableView(
+                            filter == .saved ? "No saved captures" : "No drafts",
+                            systemImage: filter == .saved ? "checkmark.circle" : "doc"
+                        )
+                    }
+                } else {
+                    if filter != .saved && (!visibleActive.isEmpty || hasMoreActive) {
+                        Section {
+                            captureRows(visibleActive)
+                            if hasMoreActive { Button("Load more active captures") { activeLimit += 100; reload() } }
+                        } header: {
+                            HStack {
+                                Text("Active captures")
+                                Spacer()
+                                if !visibleActive.isEmpty {
+                                    if resolvingActive {
+                                        ProgressView().controlSize(.small)
+                                    } else {
+                                        Button("Resolve") { resolveActive() }
+                                            .font(.footnote.weight(.medium))
+                                            .textCase(nil)
+                                            .accessibilityIdentifier("history.resolve-active")
+                                    }
+                                }
+                            }
+                        } footer: {
+                            Text("Pull down or tap Resolve to check interrupted saves. Swipe to cancel.")
+                        }
+                    }
+                    if filter != .drafts && !visibleSaved.isEmpty {
+                        Section("Saved") { captureRows(visibleSaved) }
+                    }
+                    if filter != .saved && !visibleDrafts.isEmpty {
+                        Section("Drafts") { captureRows(visibleDrafts) }
+                    }
+                    if filter == .all && !visibleCanceled.isEmpty {
+                        Section("Canceled") { captureRows(visibleCanceled) }
                     }
                 }
-                let drafts = visible.filter { $0.isDraftCapture }
-                let saved = visible.filter { !$0.isDraftCapture }
-                if !drafts.isEmpty { Section("Drafts") { captureRows(drafts) } }
-                if !saved.isEmpty { Section("Saved and canceled captures") { captureRows(saved) } }
             }
             if hasMore {
                 Button(query.isEmpty ? "Load older captures" : "Search older captures") { limit += 100; reload() }
             }
         }
-        .contentMargins(.top, 24, for: .scrollContent)
+        .contentMargins(.top, 12, for: .scrollContent)
         .navigationTitle("History")
         .navigationBarTitleDisplayMode(dynamicTypeSize.isAccessibilitySize ? .inline : .large)
         .searchable(text: $query, prompt: "Search captures")
@@ -299,11 +366,24 @@ struct DraftsView: View {
                 }.font(.callout).padding().background(.regularMaterial)
             }
         }
-        .refreshable { reload() }
+        .refreshable {
+            if !activeCaptures.isEmpty { _ = await session.resolveStuckCaptures() }
+            reload()
+        }
         .task { reload() }
         .onChange(of: session.draft?.phase) { reload() }
         .onChange(of: session.deliveryRevision) { reload() }
         .onChange(of: session.account?.id) { reload() }
+    }
+
+    private func resolveActive() {
+        guard !resolvingActive else { return }
+        resolvingActive = true
+        Task {
+            _ = await session.resolveStuckCaptures()
+            reload()
+            resolvingActive = false
+        }
     }
 
     private func captureRows(_ values: [CaptureHistorySummary]) -> some View {
@@ -376,37 +456,146 @@ struct HistoryRow: View {
         default: "Draft"
         }
     }
+
+    private var needsAttention: Bool {
+        summary.isActiveCapture && (summary.hasProblem || summary.deliveryState?.stage == .attention || summary.phase == .uncertain)
+    }
+
     var body: some View {
-        HStack(spacing: 14) {
-            VStack(alignment: .leading, spacing: 5) {
-                Text(summary.title).lineLimit(2)
-                if let first = summary.selection.channels.first {
-                    Text(first.label + (summary.selection.channels.count > 1 ? " + \(summary.selection.channels.count - 1)" : ""))
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        let statusText = Self.status(summary)
+        let showStatus = statusText != "Saved"
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(summary.title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(2)
+                if let excerpt = summary.excerpt {
+                    Text(excerpt)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                if !summary.selection.channels.isEmpty {
+                    HStack(spacing: 5) {
+                        ForEach(Array(summary.selection.channels.prefix(3))) { channel in
+                            Circle().fill(ChannelAppearance.tint(channel))
+                                .frame(width: 6, height: 6)
+                                .accessibilityHidden(true)
+                        }
+                        if let first = summary.selection.channels.first {
+                            Text(first.title + (summary.selection.channels.count > 1 ? " +\(summary.selection.channels.count - 1)" : ""))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
                 }
                 Group {
                     if dynamicTypeSize.isAccessibilitySize {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(Self.status(summary))
+                            if showStatus {
+                                Text(statusText).foregroundStyle(needsAttention ? .orange : .secondary)
+                            }
+                            if let source = summary.sourceLabel {
+                                Text(source)
+                            }
                             Text(summary.updatedAt, format: .dateTime.month(.abbreviated).day().hour().minute())
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     } else {
-                        HStack(spacing: 8) {
-                            Text(Self.status(summary))
+                        HStack(spacing: 6) {
+                            if showStatus {
+                                Text(statusText)
+                                    .fontWeight(needsAttention ? .medium : .regular)
+                                    .foregroundStyle(needsAttention ? .orange : .secondary)
+                                Text("·").foregroundStyle(.tertiary)
+                            }
+                            if let source = summary.sourceLabel {
+                                Text(source).lineLimit(1)
+                                Text("·").foregroundStyle(.tertiary)
+                            }
                             Text(summary.updatedAt, format: .dateTime.month(.abbreviated).day().hour().minute())
+                                .lineLimit(1)
                         }
                     }
-                }.font(.caption).foregroundStyle(.secondary)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if !dynamicTypeSize.isAccessibilitySize,
-               let url = summary.imageURL {
-                AsyncImage(url: url) { image in image.resizable().scaledToFill() } placeholder: {
-                    Rectangle().fill(Color(uiColor: .secondarySystemBackground))
-                }.frame(width: 56, height: 56).clipped().accessibilityHidden(true)
+
+            if !dynamicTypeSize.isAccessibilitySize && (summary.thumbnailURL != nil || summary.isPDF) {
+                HistoryThumbnail(summary: summary)
             }
-        }.padding(.vertical, 4)
+        }
+        .padding(.vertical, 3)
+    }
+}
+
+private struct HistoryThumbnail: View {
+    let summary: CaptureHistorySummary
+    @State private var localImage: UIImage?
+
+    var body: some View {
+        ZStack {
+            if let url = summary.thumbnailURL {
+                if url.isFileURL {
+                    if let localImage {
+                        Image(uiImage: localImage).resizable().scaledToFill()
+                    } else {
+                        Color(uiColor: .tertiarySystemFill)
+                    }
+                } else {
+                    AsyncImage(url: url) { image in
+                        image.resizable().scaledToFill()
+                    } placeholder: {
+                        Color(uiColor: .tertiarySystemFill)
+                    }
+                }
+            } else if summary.isPDF {
+                Color(uiColor: .tertiarySystemFill)
+                Image(systemName: "doc.richtext")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: 56, height: 56)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(alignment: .center) {
+            if summary.isVideo {
+                Image(systemName: "play.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.white)
+                    .padding(6)
+                    .background(.black.opacity(0.55), in: Circle())
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if summary.mediaCount > 1 {
+                Text("\(summary.mediaCount)")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(.black.opacity(0.62), in: Capsule())
+                    .padding(4)
+            }
+        }
+        .accessibilityHidden(true)
+        .task(id: summary.thumbnailURL) {
+            guard let url = summary.thumbnailURL, url.isFileURL else { localImage = nil; return }
+            let loaded = await Task.detached(priority: .utility) { () -> UIImage? in
+                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                      let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceThumbnailMaxPixelSize: 168,
+                        kCGImageSourceCreateThumbnailWithTransform: true
+                      ] as CFDictionary) else { return nil }
+                return UIImage(cgImage: cg)
+            }.value
+            guard !Task.isCancelled else { return }
+            localImage = loaded
+        }
     }
 }
 
@@ -420,6 +609,7 @@ struct CaptureDetailView: View {
     @State private var block: JSONValue?
     @State private var latest: CaptureDraft?
     @State private var loading = false
+    @State private var resolving = false
     private var current: CaptureDraft { latest ?? draft }
     @State private var problem: String?
 
@@ -458,6 +648,19 @@ struct CaptureDetailView: View {
             }
             if !current.isCanceled, current.phase != .saved {
                 Section {
+                    if current.isActiveCapture {
+                        Button(resolving ? "Resolving…" : "Resolve save") {
+                            guard !resolving else { return }
+                            resolving = true
+                            Task {
+                                _ = await session.resolveStuckCaptures()
+                                latest = session.historyDraft(current.id)
+                                resolving = false
+                            }
+                        }
+                        .disabled(resolving || session.busy)
+                        .accessibilityIdentifier("history.resolve-save")
+                    }
                     Button(current.deliveryState?.stopRequested == true ? "Review paused save" : (current.blockID != nil || current.phase == .uncertain ? "Review save" : "Resume capture")) { resume(current) }
                         .disabled(session.busy)
                 }
