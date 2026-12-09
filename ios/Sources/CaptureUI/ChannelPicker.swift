@@ -329,6 +329,9 @@ struct ChannelPicker: View {
             }
         }
         .onChange(of: scope) { _, _ in showSelected = false }
+        .onAppear {
+            session.ensureChannelIndexLoaded()
+        }
         .task(id: session.account?.id) {
             await indexOwnedChannels()
         }

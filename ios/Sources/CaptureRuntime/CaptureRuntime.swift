@@ -69,6 +69,26 @@ public final class CaptureRuntime {
         if let error = context.exception { throw RuntimeError(error.toString()) }
     }
 
+    deinit {
+        session.invalidateAndCancel()
+    }
+
+    /// Release network tasks, JS timers, pending continuations, and the URLSession
+    /// delegate cycle promptly (critical inside memory-constrained Share Extensions).
+    public func invalidate() {
+        for task in requests.values { task.cancel() }
+        requests.removeAll()
+        for timer in timers.values { timer.invalidate() }
+        timers.removeAll()
+        timerCallbacks.removeAll()
+        let pending = continuations
+        continuations.removeAll()
+        for continuation in pending.values {
+            continuation.resume(throwing: CancellationError())
+        }
+        session.invalidateAndCancel()
+    }
+
     public func resolve(refs: [String], extraRefs: [String] = [], policyJSON: String = "{}", refresh: Bool = false, redditCapturesJSON: String = "[]", substackCapturesJSON: String = "[]") async throws -> String {
         lastSourceDiagnostic = nil
         let refsJSON = String(decoding: try JSONEncoder().encode(refs), as: UTF8.self)

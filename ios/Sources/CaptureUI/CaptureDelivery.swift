@@ -167,6 +167,7 @@ final class CaptureDelivery {
     var progressChanged: (() -> Void)?
     var readSource: ((CaptureSubmissionSnapshot) async throws -> CapturePreparedSource)?
     var renderSource: ((JSONValue, UUID) async throws -> NativeRenderedMedia?)?
+    var reconcileSession: URLSession = CaptureTransport.session
     private var sourcePreparation: CapturePreparation?
 
     init(store: CaptureStore, credentials: CredentialStore, directory: URL, group: String, identifier: String, ingestBase: String?) throws {
@@ -183,6 +184,11 @@ final class CaptureDelivery {
     }
 
     private func retireIfIdle() {
+        guard running.isEmpty, preparationTasks.isEmpty else { return }
+        if sourcePreparation != nil {
+            sourcePreparation?.runtime.invalidate()
+            sourcePreparation = nil
+        }
         guard retiring, (try? hasPendingWork()) == false else { return }
         for transport in transports.values { transport.finish() }
     }
@@ -474,6 +480,167 @@ final class CaptureDelivery {
             }
             changed?()
         } catch { changed?() }
+    }
+
+    /// Advance only one specific submission (used by the Share Extension so sharing
+    /// one link never wakes up unrelated queued renders inside the 120 MB extension).
+    func resumeSingle(_ id: UUID) async {
+        do {
+            guard let job = try store.value(DeliveryJob.self, account: 0, kind: "delivery", id: id.uuidString),
+                  ![.done, .attention].contains(job.stage), job.stopRequestedAt == nil else { return }
+            if let identifier = job.transferSession, transports[identifier] == nil { try? attach(identifier) }
+            await advance(id)
+            changed?()
+        } catch { changed?() }
+    }
+
+    /// Automatically resolve system-interrupted, auth-recovered, known-block, and
+    /// uncertain saves on foreground launch so Active Captures never pile up into
+    /// permanently stuck zombie rows. Explicit user pauses and denied sources stay untouched.
+    @discardableResult
+    func autoRecoverInterruptedSaves(accountID: Int, includeStaleUncertain: Bool = false, advanceRecovered: Bool = true, tokenOverride: String? = nil) async -> Int {
+        guard let token = tokenOverride ?? (try? credentials.read("arena.\(accountID)")), !token.isEmpty else { return 0 }
+        let api = ArenaAPI(token: token, session: reconcileSession)
+        var recoveredIDs: [UUID] = []
+        var cachedUserBlocks: [JSONValue]?
+        var userBlocksComplete = false
+        var oldestScannedBlockDate: Date?
+        let isoStandard = ISO8601DateFormatter()
+        let isoFractional = ISO8601DateFormatter()
+        isoFractional.formatOptions.insert(.withFractionalSeconds)
+        func parseDate(_ raw: String?) -> Date? {
+            guard let raw else { return nil }
+            return isoStandard.date(from: raw) ?? isoFractional.date(from: raw)
+        }
+        func loadUserBlocks() async -> [JSONValue] {
+            if let cachedUserBlocks { return cachedUserBlocks }
+            var collected: [JSONValue] = []
+            for page in 1...4 {
+                guard let result = try? await api.recentBlocks(accountID: accountID, page: page) else { break }
+                collected.append(contentsOf: result.data)
+                for row in result.data {
+                    if let d = parseDate(row["created_at"]?.string) {
+                        oldestScannedBlockDate = oldestScannedBlockDate.map { min($0, d) } ?? d
+                    }
+                }
+                if !result.meta.hasMorePages {
+                    userBlocksComplete = true
+                    break
+                }
+            }
+            cachedUserBlocks = collected
+            return collected
+        }
+        func findCreatedBlock(for job: DeliveryJob) async -> Int? {
+            let captureID = job.id.uuidString
+            let userBlocks = await loadUserBlocks()
+            if let match = userBlocks.first(where: { $0["metadata"]?["arena_capture_id"]?.string == captureID }),
+               let id = match["id"]?.int, id > 0 {
+                return id
+            }
+            if let firstChannel = job.requiredChannels.first ?? job.draft.selection.channels.first,
+               let page = try? await api.channelContents(firstChannel.id, page: 1),
+               let match = page.data.first(where: { $0["metadata"]?["arena_capture_id"]?.string == captureID }),
+               let id = match["id"]?.int, id > 0 {
+                return id
+            }
+            return nil
+        }
+
+        guard let ids = try? store.recordIDs(account: 0, kind: "delivery") else { return 0 }
+        for rawID in ids {
+            guard let job = try? store.value(DeliveryJob.self, account: 0, kind: "delivery", id: rawID),
+                  job.draft.accountID == accountID,
+                  job.canceledAt == nil,
+                  job.stage != .done,
+                  job.transferID == nil,
+                  !running.contains(job.id) else { continue }
+            if job.interruption?.reason == .userPause && !includeStaleUncertain { continue }
+            if job.preparationFailureStage == .reading && CaptureSourceAccess.denied(job.problem) { continue }
+            guard job.stage == .attention || job.stopRequestedAt != nil || job.draft.phase == .uncertain else { continue }
+
+            // Case 1: Block already exists on Are.na — idempotently finish verification & missing connections.
+            if job.draft.blockID != nil {
+                var updated = job
+                updated.stopRequestedAt = nil
+                updated.continuedRequestedAt = nil
+                updated.interruption = nil
+                updated.problem = nil
+                updated.notBefore = nil
+                updated.attempts = 0
+                updated.connectionAttempts = 0
+                updated.page = 1
+                updated.scanningConnected = nil
+                updated.reaffirmedChannelIDs = Set(updated.requiredChannels.map(\.id))
+                updated.stage = updated.contentVerified == true ? .connections : .read
+                updated.draft.phase = .checking
+                if (try? save(updated)) != nil { recoveredIDs.append(updated.id) }
+                continue
+            }
+
+            // Case 2: No create request was ever attempted (interrupted during read/render/upload/auth).
+            let neverAttemptedCreate = job.draft.phase != .uncertain && (job.attemptedChannelIDs ?? []).isEmpty
+            if neverAttemptedCreate {
+                let systemInterrupted = [.executionClaimLost, .continuedTaskEnded].contains(job.interruption?.reason)
+                let authOrNetwork = job.problem?.contains("Reconnect") == true
+                    || job.problem?.contains("Connection failed") == true
+                    || job.problem?.contains("HTTP 401") == true
+                    || job.problem?.contains("timed out") == true
+                    || job.problem?.contains("offline") == true
+                guard systemInterrupted || authOrNetwork || includeStaleUncertain else { continue }
+                var updated = job
+                updated.stopRequestedAt = nil
+                updated.continuedRequestedAt = nil
+                updated.interruption = nil
+                updated.resumeAfterAttention()
+                if (try? save(updated)) != nil { recoveredIDs.append(updated.id) }
+                continue
+            }
+
+            // Case 3: Uncertain create — reconcile directly against Are.na by arena_capture_id.
+            if let existingBlockID = await findCreatedBlock(for: job) {
+                var updated = job
+                updated.draft.blockID = existingBlockID
+                updated.reconciledCreate = true
+                updated.stopRequestedAt = nil
+                updated.continuedRequestedAt = nil
+                updated.interruption = nil
+                updated.problem = nil
+                updated.notBefore = nil
+                updated.attempts = 0
+                updated.connectionAttempts = 0
+                updated.page = 1
+                updated.scanningConnected = nil
+                updated.reaffirmedChannelIDs = Set(updated.requiredChannels.map(\.id))
+                updated.stage = .read
+                updated.draft.phase = .checking
+                if (try? save(updated)) != nil { recoveredIDs.append(updated.id) }
+            } else {
+                let scannedPastCreation = userBlocksComplete
+                    || (oldestScannedBlockDate.map { $0 < job.createdAt.addingTimeInterval(-Self.createReadbackClockSkew) } ?? false)
+                let recentEnough = Date().timeIntervalSince(job.createdAt) < 7 * 24 * 60 * 60
+                if scannedPastCreation && (recentEnough || includeStaleUncertain) {
+                    var updated = job
+                    updated.stopRequestedAt = nil
+                    updated.continuedRequestedAt = nil
+                    updated.interruption = nil
+                    updated.problem = nil
+                    updated.notBefore = nil
+                    updated.attempts = 0
+                    updated.attemptedChannelIDs = []
+                    updated.reconcileCandidateID = nil
+                    updated.reconcileWindow = nil
+                    updated.draft.phase = .queued
+                    updated.stage = updated.prepared.payload.isEmpty ? .queued : .create
+                    if (try? save(updated)) != nil { recoveredIDs.append(updated.id) }
+                }
+            }
+        }
+        if advanceRecovered {
+            for id in recoveredIDs { await advance(id) }
+        }
+        if !recoveredIDs.isEmpty { changed?() }
+        return recoveredIDs.count
     }
 
     func continuedOperationIDs() throws -> [UUID] {

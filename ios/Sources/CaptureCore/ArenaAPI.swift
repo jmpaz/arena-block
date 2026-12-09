@@ -31,6 +31,14 @@ public actor ArenaAPI {
         try await get("blocks/\(blockID)/connections", query: ["per": "100", "page": String(page)])
     }
 
+    public func recentBlocks(accountID: Int, page: Int = 1) async throws -> Page<JSONValue> {
+        try await get("users/\(accountID)/contents", query: ["type": "Block", "sort": "created_at_desc", "per": "100", "page": String(page)])
+    }
+
+    public func channelContents(_ channelID: Int, page: Int = 1) async throws -> Page<JSONValue> {
+        try await get("channels/\(channelID)/contents", query: ["per": "100", "page": String(page)])
+    }
+
     public func create(_ payload: [String: JSONValue], channels: [Int]) async throws -> JSONValue {
         var body = payload
         body["channel_ids"] = .array(channels.map { .number(Double($0)) })

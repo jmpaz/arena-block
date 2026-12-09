@@ -477,7 +477,7 @@ public struct CaptureRootView: View {
                 } else if session.isResumingHistory {
                     Button("Cancel") { session.cancelHistoryResume() }.disabled(session.busy)
                         .accessibilityIdentifier("capture.cancel-history")
-                } else if isExtension { Button("Close") { session.persistOrReport(); completion?() } }
+                } else if isExtension { Button("Close") { completion?() } }
             }
             ToolbarItem(placement: .topBarLeading) {
                 if !isExtension {

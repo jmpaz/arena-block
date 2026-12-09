@@ -309,7 +309,8 @@ public final class CaptureSession {
         self.container = container
         // Only explicitly owned temporary working copies are eligible. Legacy
         // renders, previews and every durable capture remain outside this sweep.
-        NativeMediaWorkspace.prune(container: container)
+        // Skip disk pruning inside the memory-constrained Share Extension.
+        if !freshShare { NativeMediaWorkspace.prune(container: container) }
         credentials = CredentialStore(accessGroup: bundle.object(forInfoDictionaryKey: "CaptureKeychainGroup") as? String)
         clientID = bundle.object(forInfoDictionaryKey: "ArenaOAuthClientID") as? String ?? ""
         callbackScheme = bundle.object(forInfoDictionaryKey: "CaptureCallbackScheme") as? String ?? "arena-capture"
@@ -321,10 +322,12 @@ public final class CaptureSession {
         delivery.progressChanged = { [weak self] in self?.refreshTransferProgress() }
         try delivery.refreshPreparationFailures()
         let initialForegroundTicket = foregroundWorkTicket
-        Task {
-            guard let ticket = initialForegroundTicket else { return }
-            await configureInitialDefault(ifAdmitted: ticket)
-            await resumeForegroundDelivery(ifAdmitted: ticket)
+        if !freshShare {
+            Task {
+                guard let ticket = initialForegroundTicket else { return }
+                await configureInitialDefault(ifAdmitted: ticket)
+                await resumeForegroundDelivery(ifAdmitted: ticket)
+            }
         }
     }
 
@@ -350,7 +353,9 @@ public final class CaptureSession {
                 if let defaultChannel, defaultChannel.visibility != "private" || defaultChannel.owner.id != saved.id || defaultChannel.owner.type != "User" { defaultPolicy.provenance = false }
             }
             recent = try store.values(Channel.self, account: saved.id, kind: "recent")
-            cached = try ChannelIndex.load(accountID: saved.id, store: store)
+            // Defer loading the full channel index in the Share Extension until the picker opens
+            // to stay well below iOS's Share Extension Jetsam memory limit.
+            if !freshShare { cached = try ChannelIndex.load(accountID: saved.id, store: store) }
             automaticPaste = defaults.bool(forKey: "automaticPaste.\(saved.id)")
             autoFrameThresholdSeconds = defaults.object(forKey: "autoFrameThreshold.\(saved.id)") as? Int ?? CaptureVideoDefaults.frameThresholdSeconds
             if draft?.accountID != saved.id { draft = nil; preview = nil; retainedResult = nil }
@@ -394,6 +399,9 @@ public final class CaptureSession {
                 guard let job = try store.value(DeliveryJob.self, account: 0, kind: "delivery", id: id), job.draft.accountID == identity.id, job.stage == .attention, job.problem?.hasPrefix("Reconnect") == true else { continue }
                 guard allowsForegroundWork(ticket) else { return }
                 await delivery.retry(job.id)
+            }
+            if !freshShare {
+                _ = await delivery.autoRecoverInterruptedSaves(accountID: identity.id)
             }
             await resumeForegroundDelivery(ifAdmitted: ticket)
             guard allowsForegroundWork(ticket) else { return }
@@ -462,6 +470,11 @@ public final class CaptureSession {
             guard allowsForegroundWork(ticket) else { return }
             problem = "Couldn't load the default channel. Choose one in Settings. " + error.localizedDescription
         }
+    }
+
+    func ensureChannelIndexLoaded() {
+        guard !isPreviewFixture, cached.isEmpty, let account else { return }
+        cached = (try? ChannelIndex.load(accountID: account.id, store: store)) ?? []
     }
 
     func remember(_ channels: [Channel]) throws {
@@ -1207,9 +1220,11 @@ public final class CaptureSession {
         scheduleRecovery?()
         guard !isPreviewFixture else { return }
         startContinuedProcessing?(id)
+        let shareOnly = freshShare
         // Navigation/preview cancellation does not own this task. The job is already durable.
         Task { [self] in
-            await delivery.resume()
+            if shareOnly { await delivery.resumeSingle(id) }
+            else { await delivery.resume() }
             refreshDelivery()
         }
     }
@@ -1240,6 +1255,7 @@ public final class CaptureSession {
         do {
             // Deliberately no await before the transaction; the editor UUID is stable here.
             let id = try commitSubmission(source)
+            if let account { recent = (try? store.values(Channel.self, account: account.id, kind: "recent")) ?? recent }
             resolution?.cancel(); generation = UUID()
             adoptPlacementSubmission()
             refreshDelivery()
@@ -1404,6 +1420,21 @@ public final class CaptureSession {
         sharePresentationClosed = true
         resolution?.cancel(); generation = UUID()
         receivingShareInput = false
+        // Discard abandoned, unedited Share Sheet drafts so closing without saving
+        // never pollutes History with accidental drafts.
+        if freshShare, let current = draft,
+           current.isUnsubmittedDraft, !current.hasUserEdits, !hasDurableSubmission(current.id) {
+            try? store.transaction {
+                try store.remove(account: current.accountID, kind: "draft", id: current.id.uuidString)
+                if var workspace = try store.value(CaptureWorkspace.self, account: current.accountID, kind: "workspace", id: workspaceID),
+                   workspace.activeDraftID == current.id {
+                    workspace.activeDraftID = nil
+                    try store.save(workspace, account: current.accountID, kind: "workspace", id: workspaceID)
+                }
+            }
+        }
+        resolvedSources.invalidate(); expandedSources.invalidate(); renderedSources.removeAll(); renderedIdentity = nil
+        runtime?.invalidate(); runtime = nil
         delivery?.finishSharing()
     }
 
@@ -1421,6 +1452,10 @@ public final class CaptureSession {
 
     public func resumeForegroundDelivery(ifAdmitted ticket: CaptureForegroundAdmission.Ticket) async {
         guard allowsForegroundWork(ticket), !isPreviewFixture, !sharePresentationClosed else { return }
+        if !freshShare, let account {
+            _ = await delivery.autoRecoverInterruptedSaves(accountID: account.id)
+        }
+        guard allowsForegroundWork(ticket) else { return }
         await delivery.resume()
         guard allowsForegroundWork(ticket) else { return }
         refreshDelivery()

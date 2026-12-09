@@ -123,6 +123,69 @@ final class CaptureForegroundRecoveryTests: XCTestCase {
         }
     }
 
+    @MainActor func testAutoRecoverResumesSystemInterruptionsAndKnownBlocksWhileRespectingUserPause() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try CaptureStore(url: root.appendingPathComponent("capture.sqlite"))
+        let delivery = try CaptureDelivery(store: store, credentials: CredentialStore(accessGroup: nil), directory: root.appendingPathComponent("delivery"), group: "fixture", identifier: "fixture", ingestBase: nil)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SelfHealReconcileProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel(); SelfHealReconcileProtocol.reset() }
+        delivery.reconcileSession = session
+
+        let channel = Channel(id: 101, title: "Inbox", slug: "inbox", visibility: "private", owner: .init(id: 42, name: "Fixture", slug: "fixture", type: "User"))
+
+        // 1. System-interrupted pre-create job -> should auto-recover
+        var interruptedDraft = CaptureDraft(accountID: 42, defaultChannel: channel, input: "https://example.test/one")
+        interruptedDraft.phase = .queued
+        let interruptedJob = DeliveryJob(id: interruptedDraft.id, receiptID: UUID(), draft: interruptedDraft, prepared: .init(payload: [:], update: [:]), attemptedChannelIDs: [], resumeStage: .reading, stage: .attention, stopRequestedAt: Date(), interruption: .init(reason: .executionClaimLost, stage: .reading, transferID: nil))
+        try store.save(interruptedJob, account: 0, kind: "delivery", id: interruptedJob.id.uuidString)
+
+        // 2. Explicit user-paused job -> must NOT auto-recover
+        var pausedDraft = CaptureDraft(accountID: 42, defaultChannel: channel, input: "https://example.test/two")
+        pausedDraft.phase = .queued
+        let pausedJob = DeliveryJob(id: pausedDraft.id, receiptID: UUID(), draft: pausedDraft, prepared: .init(payload: [:], update: [:]), attemptedChannelIDs: [], resumeStage: .reading, stage: .attention, stopRequestedAt: Date(), interruption: .init(reason: .userPause, stage: .reading, transferID: nil))
+        try store.save(pausedJob, account: 0, kind: "delivery", id: pausedJob.id.uuidString)
+
+        // 3. Uncertain create whose block exists on Are.na -> should adopt blockID & clear uncertain
+        var uncertainFoundDraft = CaptureDraft(accountID: 42, defaultChannel: channel, input: "https://example.test/three")
+        uncertainFoundDraft.phase = .uncertain
+        let uncertainFoundJob = DeliveryJob(id: uncertainFoundDraft.id, receiptID: UUID(), draft: uncertainFoundDraft, prepared: .init(payload: ["value": .string("hello")], update: [:]), attemptedChannelIDs: [101], stage: .attention, problem: "Couldn't confirm this save.")
+        try store.save(uncertainFoundJob, account: 0, kind: "delivery", id: uncertainFoundJob.id.uuidString)
+
+        // 4. Uncertain create affirmatively absent on Are.na -> should re-queue create
+        var uncertainAbsentDraft = CaptureDraft(accountID: 42, defaultChannel: channel, input: "https://example.test/four")
+        uncertainAbsentDraft.phase = .uncertain
+        let uncertainAbsentJob = DeliveryJob(id: uncertainAbsentDraft.id, receiptID: UUID(), draft: uncertainAbsentDraft, prepared: .init(payload: ["value": .string("absent")], update: [:]), attemptedChannelIDs: [101], stage: .attention, problem: "Couldn't confirm this save.")
+        try store.save(uncertainAbsentJob, account: 0, kind: "delivery", id: uncertainAbsentJob.id.uuidString)
+
+        SelfHealReconcileProtocol.userBlocksJSON = """
+        {"data":[{"id":7777,"created_at":"2026-12-08T20:00:00Z","metadata":{"arena_capture_id":"\(uncertainFoundJob.id.uuidString)"}}],"meta":{"has_more_pages":false}}
+        """
+
+        let recovered = await delivery.autoRecoverInterruptedSaves(accountID: 42, advanceRecovered: false, tokenOverride: "fixture-token")
+        XCTAssertEqual(recovered, 3)
+
+        let updatedInterrupted = try XCTUnwrap(store.value(DeliveryJob.self, account: 0, kind: "delivery", id: interruptedJob.id.uuidString))
+        XCTAssertNil(updatedInterrupted.stopRequestedAt)
+        XCTAssertEqual(updatedInterrupted.stage, .reading)
+
+        let stillPaused = try XCTUnwrap(store.value(DeliveryJob.self, account: 0, kind: "delivery", id: pausedJob.id.uuidString))
+        XCTAssertNotNil(stillPaused.stopRequestedAt)
+        XCTAssertEqual(stillPaused.stage, .attention)
+
+        let adopted = try XCTUnwrap(store.value(DeliveryJob.self, account: 0, kind: "delivery", id: uncertainFoundJob.id.uuidString))
+        XCTAssertEqual(adopted.draft.blockID, 7777)
+        XCTAssertEqual(adopted.stage, .read)
+        XCTAssertEqual(adopted.draft.phase, .checking)
+
+        let retried = try XCTUnwrap(store.value(DeliveryJob.self, account: 0, kind: "delivery", id: uncertainAbsentJob.id.uuidString))
+        XCTAssertNil(retried.draft.blockID)
+        XCTAssertEqual(retried.stage, .create)
+        XCTAssertEqual(retried.draft.phase, .queued)
+    }
+
     @MainActor private func fixture(_ action: (CaptureDelivery, CaptureStore, URL) throws -> Void) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -141,4 +204,21 @@ final class CaptureForegroundRecoveryTests: XCTestCase {
         try store.save(job, account: 0, kind: "delivery", id: job.id.uuidString)
         return job
     }
+}
+
+private final class SelfHealReconcileProtocol: URLProtocol {
+    static var userBlocksJSON = #"{"data":[],"meta":{"has_more_pages":false}}"#
+    static func reset() { userBlocksJSON = #"{"data":[],"meta":{"has_more_pages":false}}"# }
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let body = request.url?.path.contains("/users/") == true
+            ? Self.userBlocksJSON
+            : #"{"data":[],"meta":{"has_more_pages":false}}"#
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() { }
 }
