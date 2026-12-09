@@ -51,6 +51,8 @@ struct ChannelPicker: View {
     @State private var searchFocused = false
     @State private var searchIndex = ChannelSearch.Index([])
     @State private var indexRevision = 0
+    @State private var indexingChannels = false
+    @State private var indexProblem: String?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     init(session: CaptureSession, choosingDefault: Bool = false, onClose: (() -> Void)? = nil) {
@@ -163,6 +165,8 @@ struct ChannelPicker: View {
                 }
             }
             if let problem = session.problem { Text(problem).font(.footnote).foregroundStyle(.secondary) }
+            if indexingChannels { Text("Updating on-device channel search…").font(.footnote).foregroundStyle(.secondary) }
+            if let indexProblem { Text(indexProblem).font(.footnote).foregroundStyle(.secondary) }
         }
         .padding(.horizontal, 20).padding(.vertical, 12)
         .background(Color(uiColor: .systemBackground))
@@ -325,6 +329,9 @@ struct ChannelPicker: View {
             }
         }
         .onChange(of: scope) { _, _ in showSelected = false }
+        .task(id: session.account?.id) {
+            await indexOwnedChannels()
+        }
         .task(id: session.cached) {
             let channels = session.cached
             let build = Task.detached(priority: .userInitiated) { ChannelSearch.Index(channels) }
@@ -458,6 +465,24 @@ struct ChannelPicker: View {
         }
     }
 
+    // Build the offline index only while the picker is open. Each page is
+    // committed independently so cancellation, offline use and rate limits
+    // leave already received channels available.
+    private func indexOwnedChannels() async {
+        guard let account = session.account, !account.supportsSearch, let api = session.api else { return }
+        defer { indexingChannels = false }
+        do {
+            try await ChannelIndex.sync(
+                accountID: account.id, store: session.store,
+                fetch: { page in try await api.channels(accountID: account.id, page: page) },
+                isCurrent: { session.account?.id == account.id },
+                onStart: { indexingChannels = true; indexProblem = nil },
+                onPage: { session.cached = $0 }
+            )
+        } catch is CancellationError { }
+        catch { indexProblem = "On-device channel search may be incomplete. Reopen the picker to retry. " + error.localizedDescription }
+    }
+
     private func fetchNextPage() {
         guard let page = nextPage, !loading, problem == nil, displayedSearch == searchKey else { return }
         loading = true
@@ -477,7 +502,7 @@ struct ChannelPicker: View {
             else if account.supportsSearch { result = try await api.search(term, scope: scope, page: page) }
             else {
                 guard ticket == requestID else { return }
-                problem = "Search across Are.na requires Premium."
+                problem = "Search across Are.na requires Premium. On-device search includes channels retrieved so far."
                 return
             }
             try Task.checkCancellation()

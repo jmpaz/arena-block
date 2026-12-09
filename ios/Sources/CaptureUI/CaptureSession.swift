@@ -350,7 +350,7 @@ public final class CaptureSession {
                 if let defaultChannel, defaultChannel.visibility != "private" || defaultChannel.owner.id != saved.id || defaultChannel.owner.type != "User" { defaultPolicy.provenance = false }
             }
             recent = try store.values(Channel.self, account: saved.id, kind: "recent")
-            cached = try store.values(Channel.self, account: saved.id, kind: "channel", limit: 500)
+            cached = try ChannelIndex.load(accountID: saved.id, store: store)
             automaticPaste = defaults.bool(forKey: "automaticPaste.\(saved.id)")
             autoFrameThresholdSeconds = defaults.object(forKey: "autoFrameThreshold.\(saved.id)") as? Int ?? CaptureVideoDefaults.frameThresholdSeconds
             if draft?.accountID != saved.id { draft = nil; preview = nil; retainedResult = nil }
@@ -466,11 +466,8 @@ public final class CaptureSession {
 
     func remember(_ channels: [Channel]) throws {
         guard let account else { return }
-        try store.transaction {
-            for channel in channels { try store.save(channel, account: account.id, kind: "channel", id: String(channel.id)) }
-            try store.prune(account: account.id, kind: "channel", keeping: 500)
-        }
-        cached = try store.values(Channel.self, account: account.id, kind: "channel", limit: 500)
+        try ChannelIndex.remember(channels, accountID: account.id, store: store)
+        cached = try ChannelIndex.load(accountID: account.id, store: store)
     }
 
     var actualDestinations: [Channel] {
