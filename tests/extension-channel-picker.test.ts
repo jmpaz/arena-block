@@ -3,13 +3,13 @@ import { ChannelPickerModel, channelPage, matchesChannel, type ChannelRow } from
 import { routeBrowserDestinations } from "../extension/src/browser-save.ts";
 
 const row = (id: number, title = `Channel ${id}`): ChannelRow => ({ id, title, slug: `channel-${id}`,
-  visibility: id % 2 ? "private" : "public", owner: { name: "Example", slug: "josh" }, count: id });
+  visibility: id % 2 ? "private" : "public", owner: { name: "Example", slug: "example" }, count: id });
 
 test("channel pages preserve metadata, ownership, permissions and next page", () => {
   const page = channelPage({ accountId: 7, channels: [{ id: 2, title: "Reading", slug: "reading",
-    visibility: "closed", owner: { name: "Example", slug: "josh" }, count: 42, canAdd: false }], nextPage: 3 }, 2);
+    visibility: "closed", owner: { name: "Example", slug: "example" }, count: 42, canAdd: false }], nextPage: 3 }, 2);
   expect(page).toEqual({ accountId: 7, rows: [{ id: 2, title: "Reading", slug: "reading",
-    visibility: "closed", owner: { name: "Example", slug: "josh" }, count: 42, canAdd: false }], nextPage: 3 });
+    visibility: "closed", owner: { name: "Example", slug: "example" }, count: 42, canAdd: false }], nextPage: 3 });
   expect(channelPage({ data: [row(1)], meta: { has_more_pages: true } }, 1).nextPage).toBe(2);
 });
 
@@ -39,5 +39,5 @@ test("unavailable channels cannot be added, and twenty selections keep their rou
   picker.add("my-default");
   expect(routeBrowserDestinations([...picker.selected.values()].map(value => value.value),
     { channel: "my-default", mode: "always" })).toHaveLength(20);
-  expect(matchesChannel(row(1, "Motion Index"), "josh motion")).toBe(true);
+  expect(matchesChannel(row(1, "Motion Index"), "example motion")).toBe(true);
 });

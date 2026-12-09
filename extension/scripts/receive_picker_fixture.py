@@ -65,7 +65,7 @@ def main():
                         if (url.endsWith('/me')) return Response.json({data:{id:7}});
                         const params = new URL(url).searchParams;
                         const make = (id,title,canAdd=true) => ({id,title,slug:title.toLowerCase().replaceAll(' ','-'),
-                          visibility:id===2?'private':'public',owner:{name:'Josh',slug:'josh'},
+                          visibility:id===2?'private':'public',owner:{name:'Example',slug:'example'},
                           counts:{contents:id*12},can:{add_to:canAdd}});
                         if (url.includes('/users/7/contents')) {
                           const page = Number(params.get('page'));

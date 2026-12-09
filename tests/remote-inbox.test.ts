@@ -37,7 +37,7 @@ describe("opt-in Remote Inbox routing and profiles", () => {
   });
   test("URL normalization rejects private credential arguments and unsupported destinations", () => {
     expect(normalizeChannels(["https://www.are.na/example-user/remote-inbox", "remote-inbox"])).toEqual(["remote-inbox"]);
-    for (const invalid of ["https://secret@www.are.na/josh/remote-inbox", "https://www.are.na/josh/remote-inbox?token=secret", "https://www.are.na/block/123", "https://elsewhere.invalid/josh/remote-inbox", "0", "9007199254740993"]) expect(() => normalizeChannels([invalid])).toThrow();
+    for (const invalid of ["https://secret@www.are.na/example/remote-inbox", "https://www.are.na/example/remote-inbox?token=secret", "https://www.are.na/block/123", "https://elsewhere.invalid/example/remote-inbox", "0", "9007199254740993"]) expect(() => normalizeChannels([invalid])).toThrow();
   });
   test("config only accepts named credential references and keeps origins separate", () => {
     const separate = userConfigSchema.parse({ credentialProfiles: { human: { arenaTokenEnv: "ARENA_HUMAN_TOKEN", expectedAccountId: 700 }, bot: { arenaTokenEnv: "ARENA_BOT_TOKEN" } }, clients: { cli: "human", mcpLocal: "bot", mcpRemote: "bot" } });

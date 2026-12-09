@@ -53,7 +53,7 @@ final class CapturePickerPerformanceProbeTests: XCTestCase {
         for count in [500, 2000] {
             let cache = Array(channels.prefix(count))
             let index = ChannelSearch.Index(cache)
-            for query in ["interface", "interfce", "josh interface", "xyzabc", "field notes"] {
+            for query in ["interface", "interfce", "example interface", "xyzabc", "field notes"] {
                 for iteration in 0..<5 {
                     time("indexed-search:\(query)", count: count, iteration: iteration) {
                         _ = index.matches(query: query)

@@ -34,7 +34,7 @@ class ReadOnlyArenaClient extends ArenaClient {
       id: 913,
       position: 4622,
       connected_at: "2026-10-06T20:50:32Z",
-      connected_by: { id: 8, name: "Example Pazmino" },
+      connected_by: { id: 8, name: "Example User" },
       metadata: { ab_schema: 2, ac_schema: 3 },
     };
   }
@@ -66,7 +66,7 @@ describe("authenticated metadata read endpoint", () => {
         channel: { id: 9002, title: "Inbox" },
         connectionId: 913,
         connection: {
-          connectedBy: { name: "Example Pazmino" },
+          connectedBy: { name: "Example User" },
           position: 4622,
           metadata: { state: "present", value: { ab_schema: 2, ac_schema: 3 } },
         },
