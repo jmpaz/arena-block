@@ -170,11 +170,11 @@ function wait(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-const DEFAULT_THREAD_RETRY_DELAYS_MS = [150, 300, 500, 800, 1200, 1600];
+const DEFAULT_THREAD_RETRY_DELAYS_MS = [200, 400, 800, 1500, 2500, 4000, 5000, 6000, 8000];
 // FxEmbed caches single-tweet fallbacks (thread: null) under the thread status cache key
 // for 60s keyed by `lang`. Stepping through 3-letter non-translatable ISO codes bypasses
 // a poisoned cache bucket without triggering FxEmbed's 2/5-char translation path.
-const THREAD_FRESH_LANG_BUCKETS = ["und", "zxx", "unk", "qme", "qst", "qam", "qct", "qht"];
+const THREAD_FRESH_LANG_BUCKETS = ["und", "zxx", "unk", "qme", "qst", "qam", "qct", "qht", "mul"];
 
 export class XProvider implements SocialProvider {
   private readonly cache = new Map<string, { tweet: Json; expiresAt: number }>();
@@ -245,7 +245,11 @@ export class XProvider implements SocialProvider {
         await wait(this.threadRetryDelaysMs[attempt]!, bounded);
         continue;
       }
-      if (!Array.isArray(chain)) throw new SourceReadError("x.com thread discovery returned no thread array");
+      if (!Array.isArray(chain)) throw new SourceReadError(
+        chain === null
+          ? "x.com thread discovery returned no thread array (public thread upstream temporarily unavailable); retry shortly or omit -t"
+          : "x.com thread discovery returned no thread array",
+      );
       if (!chain.length) throw new SourceReadError("x.com thread discovery returned an empty thread");
       return { payload: payload!, status, chain };
     }
