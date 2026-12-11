@@ -72,13 +72,22 @@ async function pause(milliseconds: number, signal?: AbortSignal): Promise<void> 
 }
 
 export class ArenaBlockClient {
+  private preflightVersion?: { build: z.infer<typeof buildInfoSchema>; expires: number };
+  private readonly progress = new WeakMap<AbortSignal, (status: SaveStatus) => void>();
+
+  observeSave(signal: AbortSignal, listener: (status: SaveStatus) => void): void {
+    this.progress.set(signal, listener);
+  }
+
   constructor(private readonly endpoint: string, private readonly token: string, private readonly fetcher: Fetcher = fetch) {}
 
   private async request(path: string, body?: unknown, signal?: AbortSignal, timeoutMs = body === undefined ? 10_000 : 160_000): Promise<unknown> {
     if (body && typeof body === "object" && "plan" in body) {
       const required = requiredPlanCapabilities((body as { plan: BlockPlan }).plan);
+      const preflight = this.preflightVersion;
+      this.preflightVersion = undefined;
       if (required.length) {
-        const serving = buildInfoSchema.parse(await this.request("/v1/version", undefined, signal));
+        const serving = preflight && Date.now() < preflight.expires ? preflight.build : buildInfoSchema.parse(await this.request("/v1/version", undefined, signal));
         const missing = required.filter(capability => !serving.planCapabilities?.includes(capability));
         if (missing.length) throw new PublicationError(`Daemon does not support this plan (${missing.join(", ")}). Local resolve, plan and render are available; install a matching daemon before publishing. No save was submitted.`);
       }
@@ -246,7 +255,8 @@ export class ArenaBlockClient {
 
   async assertSaveProfile(config: UserConfig, origin: SaveOrigin, selected?: string): Promise<void> {
     const profile = credentialProfile(config, origin, selected);
-    const policy = z.object({ credential: z.object({ profile: z.string(), arenaTokenEnv: z.string(), expectedAccountId: z.number().int().positive().safe().optional() }), mcpPublishingEnabled: z.boolean() }).parse(await this.request("/v1/save-policy"));
+    const policy = z.object({ credential: z.object({ profile: z.string(), arenaTokenEnv: z.string(), expectedAccountId: z.number().int().positive().safe().optional() }), mcpPublishingEnabled: z.boolean(), version: buildInfoSchema.optional() }).parse(await this.request("/v1/save-policy?include=version"));
+    this.preflightVersion = policy.version && { build: policy.version, expires: Date.now() + 10_000 };
     if (profile.name !== policy.credential.profile || profile.arenaTokenEnv !== policy.credential.arenaTokenEnv
       || profile.expectedAccountId !== undefined && policy.credential.expectedAccountId !== undefined && profile.expectedAccountId !== policy.credential.expectedAccountId) throw new Error("Selected client credential profile/account does not match the daemon; no fallback or save was attempted");
     if (origin !== "cli" && !policy.mcpPublishingEnabled) throw new Error("MCP publishing is disabled on this daemon");
@@ -294,11 +304,54 @@ export class ArenaBlockClient {
       || error instanceof TypeError || error instanceof DOMException && error.name === "TimeoutError";
   }
 
+  private async streamCliSave(id: string, signal: AbortSignal, report?: (value: SaveStatus) => void): Promise<SaveStatus | undefined> {
+    const response = await abortable(this.fetcher(`${this.endpoint.replace(/\/$/, "")}/v1/saves/${id}`, {
+      signal, redirect: "error", headers: { authorization: `Bearer ${this.token}`, accept: "text/event-stream" },
+    }), deadline(8_000, signal));
+    const checked = (value: unknown) => {
+      const status = saveStatusSchema.parse(value);
+      if (status.saveId !== id) throw new Error("Save status does not match the operation UUID");
+      return status;
+    };
+    const type = response.headers.get("content-type")?.split(";")[0];
+    if (response.ok && type === "application/json") return checked(JSON.parse(await responseText(response, 4 * 1024 * 1024, signal)));
+    if (!response.ok || type !== "text/event-stream" || !response.body) {
+      void response.body?.cancel().catch(() => {});
+      return;
+    }
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "";
+    try {
+      while (true) {
+        let part: Awaited<ReturnType<typeof reader.read>>;
+        try { part = await abortable(reader.read(), deadline(30_000, signal)); }
+        catch { signal.throwIfAborted(); return; }
+        const { value, done } = part;
+        if (done) return;
+        buffer += value;
+        let end: number;
+        while ((end = buffer.indexOf("\n\n")) >= 0) {
+          const frame = buffer.slice(0, end);
+          buffer = buffer.slice(end + 2);
+          if (frame.length > 4 * 1024 * 1024) throw new Error("Save status event exceeds size limit");
+          if (!frame.startsWith("data: ")) continue;
+          const status = checked(JSON.parse(frame.slice(6)));
+          report?.(status);
+          if (!status.active) return status;
+        }
+        if (buffer.length > 4 * 1024 * 1024) throw new Error("Save status event exceeds size limit");
+      }
+    } finally { void reader.cancel().catch(() => {}); reader.releaseLock(); }
+  }
+
   private async awaitCliSave(id: string, initial: SaveStatus, signal?: AbortSignal, precreateRetries = 1): Promise<PublicationReceipt> {
     let status = initial, failedReads = 0;
     const stopAt = Date.now() + 660_000;
+    const report = signal && this.progress.get(signal);
+    let tryStream = true, delay = 50;
     while (Date.now() < stopAt) {
       signal?.throwIfAborted();
+      report?.(status);
       if (!status.active && !status.failure && status.phase === "saved" && status.receipt) return status.receipt;
       if (!status.active && status.phase === "unknown" && !status.failure && !status.receipt && !status.attempt && !status.cancelRequested && precreateRetries > 0) {
         precreateRetries--;
@@ -311,7 +364,20 @@ export class ArenaBlockClient {
         continue;
       }
       if (!status.active) break;
-      await pause(1500, signal);
+      if (tryStream) {
+        tryStream = false;
+        const controller = new AbortController();
+        const bounded = deadline(Math.min(360_000, stopAt - Date.now()), signal ? AbortSignal.any([signal, controller.signal]) : controller.signal);
+        try {
+          const observed = await this.streamCliSave(id, bounded, report);
+          if (observed) { status = observed; continue; }
+        } catch (error) {
+          signal?.throwIfAborted();
+          if (!this.transientOwnerFailure(error)) throw error;
+        } finally { controller.abort(); }
+      }
+      await pause(delay, signal);
+      delay = Math.min(1000, delay * 2);
       try { status = await this.saveStatus(id, "cli", signal); failedReads = 0; }
       catch (error) {
         if (!this.transientOwnerFailure(error) || ++failedReads > 5) throw error;

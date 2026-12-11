@@ -209,3 +209,23 @@ test("async owner route acknowledges a save while rendering waits, then retains 
     expect(api.creates()).toBe(1);
   } finally { release(); await service.close(); await rm(directory, { recursive: true, force: true }); }
 });
+
+test("an interrupted event stream resumes journal reads without another submission", async () => {
+  const requests: string[] = [];
+  const observed: string[] = [];
+  const client = new ArenaBlockClient("https://owner.invalid", "fixture", async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    requests.push(path);
+    if (path === "/v1/saves") return json(status("running", true), 202);
+    if (new Headers(init?.headers).get("accept") === "text/event-stream") {
+      const data = `data: ${JSON.stringify(status("running", true, { receipt: { ...receipt, stage: "connecting" } }))}\n\ndata: {`;
+      return new Response(data, { headers: { "content-type": "text/event-stream" } });
+    }
+    return json(status("saved", false, { receipt }));
+  });
+  const signal = AbortSignal.timeout(2_000);
+  client.observeSave(signal, state => { if (state.receipt?.stage) observed.push(state.receipt.stage); });
+  expect((await client.publishIntent(plan, intent, undefined, signal)).id).toBe(receipt.id);
+  expect(observed).toContain("connecting");
+  expect(requests).toEqual(["/v1/saves", `/v1/saves/${id}`, `/v1/saves/${id}`]);
+});

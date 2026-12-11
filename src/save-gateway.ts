@@ -39,6 +39,7 @@ export type SaveBackend = { save(input: SaveSubmission, signal?: AbortSignal): P
 export class SaveGateway {
   private active = new Map<string, { controller: AbortController; pending: Promise<unknown>; submission: SaveSubmission; cancelRequested: boolean }>();
   private stopping = false;
+  private readonly completions = new EventTarget();
   constructor(private readonly client: ArenaClient, private readonly publisher: ArenaPublisher, private readonly store: ArenaBlockStore,
     private readonly credential: { profile: string; expectedAccountId?: number }, private readonly remotePolicy?: RemoteProvenancePolicy, private readonly timeoutMs = 300_000) {}
 
@@ -70,6 +71,48 @@ export class SaveGateway {
     return saveStatusSchema.parse({ ...state, saveId: id, phase, active, cancelRequested: phase === "saved" ? false : context.cancelRequested,
       ...(phase !== "saved" && context.failure ? { failure: context.failure } : {}),
       authentication: context.accountId !== undefined ? { accountId: context.accountId, credentialProfile: context.credentialProfile, authenticatedAccountVerified: true } : { credentialProfile: context.credentialProfile, authenticatedAccountVerified: false } });
+  }
+
+  statusStream(id: string, signal: AbortSignal): ReadableStream<Uint8Array> {
+    const initial = this.status(id);
+    const planHash = this.active.get(id)?.submission.plan.hash;
+    let unsubscribe = () => {};
+    return new ReadableStream({
+      start: controller => {
+        const encoder = new TextEncoder();
+        const send = (status: SaveStatus) => {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(status)}\n\n`));
+          if (!status.active) close();
+        };
+        let scheduled = false, closed = false;
+        const changed = () => {
+          if (scheduled || closed) return;
+          scheduled = true;
+          queueMicrotask(() => {
+            scheduled = false;
+            if (!closed) {
+              try { send(this.status(id)); }
+              catch (error) { unsubscribe(); controller.error(error); }
+            }
+          });
+        };
+        const close = () => { unsubscribe(); controller.close(); };
+        const heartbeat = setInterval(() => controller.enqueue(encoder.encode(": keepalive\n\n")), 15_000);
+        unsubscribe = () => {
+          closed = true;
+          clearInterval(heartbeat);
+          this.completions.removeEventListener(id, changed);
+          if (planHash) this.store.receiptChanges.removeEventListener(planHash, changed);
+          signal.removeEventListener("abort", close);
+        };
+        this.completions.addEventListener(id, changed);
+        if (planHash) this.store.receiptChanges.addEventListener(planHash, changed);
+        signal.addEventListener("abort", close, { once: true });
+        if (signal.aborted) close();
+        else send(initial);
+      },
+      cancel: () => unsubscribe(),
+    });
   }
 
   cancel(id: string): SaveStatus {
@@ -205,6 +248,7 @@ export class SaveGateway {
       throw error;
     }).finally(() => {
       this.active.delete(id);
+      this.completions.dispatchEvent(new Event(id));
       signal?.removeEventListener("abort", abort);
     });
     this.active.set(id, { controller, pending, submission, cancelRequested: false });

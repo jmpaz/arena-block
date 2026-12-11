@@ -71,8 +71,10 @@ export async function publicationWithProgress(
     } catch { /* Older daemons and temporary read failures retain elapsed feedback. */ }
     finally { reading = false; draw(); }
   };
+  const observesSave = journaledSave && operationId && daemon.observeSave;
+  if (observesSave) daemon.observeSave(controller.signal, status => { saveState = status; state = status; draw(); });
   draw();
-  const timer = stream?.isTTY ? setInterval(() => { draw(); void observe(); }, 1000) : undefined;
+  const timer = stream?.isTTY ? setInterval(() => { draw(); if (!observesSave) void observe(); }, 1000) : undefined;
   try {
     const result = await operation(controller.signal);
     if (!interrupted) return result;

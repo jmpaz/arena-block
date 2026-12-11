@@ -227,6 +227,7 @@ export function createService(config: ServiceConfig, dependencies: { client?: Ar
       if (request.method === "GET" && url.pathname === "/v1/save-policy") return json({
         credential: { profile: config.credential?.profile ?? "shared", arenaTokenEnv: config.credential?.arenaTokenEnv ?? "ARENA_WRITE_ACCESS_TOKEN", ...(config.credential?.expectedAccountId ?? config.remoteProvenance?.expectedAccountId ? { expectedAccountId: config.credential?.expectedAccountId ?? config.remoteProvenance?.expectedAccountId } : {}) },
         mcpPublishingEnabled: Boolean(config.mcpPublishingEnabled),
+        ...(url.searchParams.get("include") === "version" ? { version } : {}),
       });
       if (request.method === "GET" && url.pathname === "/v1/channel-index") {
         return json(channelIndex.read(await pickerAccount(request.signal)));
@@ -314,7 +315,13 @@ export function createService(config: ServiceConfig, dependencies: { client?: Ar
           return json(await saves.save(input, saveRoot === "/v1/saves" ? "cli" : "mcp-local"));
         }
         const suffix = url.pathname.slice(saveRoot.length + 1), parts = suffix.split("/");
-        if (parts.length === 1 && request.method === "GET") return json(saves.status(parts[0]!));
+        if (parts.length === 1 && request.method === "GET") {
+          if (saveRoot === "/v1/saves" && request.headers.get("accept") === "text/event-stream")
+            return new Response(saves.statusStream(parts[0]!, request.signal), { headers: {
+              "content-type": "text/event-stream", "cache-control": "no-store", "x-accel-buffering": "no",
+            } });
+          return json(saves.status(parts[0]!));
+        }
         if (parts.length === 2 && parts[1] === "intent" && request.method === "GET") return json(saves.intent(parts[0]!));
         if (parts.length === 2 && parts[1] === "retry" && request.method === "POST") {
           z.object({}).strict().parse(await boundedJson(request, 1024, deadline(10_000, request.signal)));

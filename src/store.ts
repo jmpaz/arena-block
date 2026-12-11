@@ -35,6 +35,7 @@ export const blockHistoryQueries = {
 
 export class ArenaBlockStore {
   private readonly database: Database;
+  readonly receiptChanges = new EventTarget();
 
   constructor(private readonly path: string, options: { private?: boolean } = {}) {
     const directory = dirname(path);
@@ -615,5 +616,6 @@ export class ArenaBlockStore {
       receipt.createdAt,
       receipt.updatedAt,
     );
+    this.receiptChanges.dispatchEvent(new Event(receipt.planHash));
   }
 }
