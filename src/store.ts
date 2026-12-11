@@ -27,6 +27,12 @@ export type RemoteConnectionMigration = {
   migratedAt: string;
 };
 
+export const blockHistoryQueries = {
+  saves: "SELECT record_json FROM remote_saves WHERE json_extract(record_json, '$.blockId') = ?",
+  migrations: "SELECT record_json FROM remote_connection_migrations WHERE json_extract(record_json, '$.blockId') = ?",
+  placements: "SELECT record_json FROM existing_block_placements WHERE json_extract(record_json, '$.blockId') = ?",
+} as const;
+
 export class ArenaBlockStore {
   private readonly database: Database;
 
@@ -79,6 +85,7 @@ export class ArenaBlockStore {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS publications_block ON publications(block_id);
       CREATE INDEX IF NOT EXISTS publications_plan_hash ON publications(plan_hash);
       CREATE TABLE IF NOT EXISTS creation_attempts (
         id TEXT PRIMARY KEY,
@@ -126,6 +133,9 @@ export class ArenaBlockStore {
       CREATE TABLE IF NOT EXISTS save_cancellations (id TEXT PRIMARY KEY, requested_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS save_account_scope (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), profile TEXT NOT NULL, account_id INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS existing_block_placements (id TEXT PRIMARY KEY, record_json TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS remote_saves_block ON remote_saves(json_extract(record_json, '$.blockId'));
+      CREATE INDEX IF NOT EXISTS remote_connection_migrations_block ON remote_connection_migrations(json_extract(record_json, '$.blockId'));
+      CREATE INDEX IF NOT EXISTS existing_block_placements_block ON existing_block_placements(json_extract(record_json, '$.blockId'));
       CREATE TABLE IF NOT EXISTS block_connection_attempts (
         block_id INTEGER NOT NULL, channel_id INTEGER NOT NULL,
         owner_id TEXT NOT NULL, created_at TEXT NOT NULL,
@@ -225,20 +235,20 @@ export class ArenaBlockStore {
       }
       this.rememberBlockConnectionAttempts(blockId, targets, `receipt:${receipt.id}`);
     }
-    const originals = this.database.query("SELECT record_json FROM remote_saves").all() as Array<{ record_json: string }>;
+    const originals = this.database.query(blockHistoryQueries.saves).all(blockId) as Array<{ record_json: string }>;
     for (const row of originals) {
       const record = JSON.parse(row.record_json) as RemoteSaveRecord;
-      if (record.blockId === blockId) this.rememberBlockConnectionAttempts(blockId, record.attemptedChannels, `save:${record.saveId}`);
+      this.rememberBlockConnectionAttempts(blockId, record.attemptedChannels, `save:${record.saveId}`);
     }
-    const migrations = this.database.query("SELECT record_json FROM remote_connection_migrations").all() as Array<{ record_json: string }>;
+    const migrations = this.database.query(blockHistoryQueries.migrations).all(blockId) as Array<{ record_json: string }>;
     for (const row of migrations) {
       const record = JSON.parse(row.record_json) as RemoteConnectionMigration;
-      if (record.blockId === blockId) this.rememberBlockConnectionAttempts(blockId, [record.fromChannelId, record.toChannelId], `migration:${record.saveId}`);
+      this.rememberBlockConnectionAttempts(blockId, [record.fromChannelId, record.toChannelId], `migration:${record.saveId}`);
     }
-    const placements = this.database.query("SELECT record_json FROM existing_block_placements").all() as Array<{ record_json: string }>;
+    const placements = this.database.query(blockHistoryQueries.placements).all(blockId) as Array<{ record_json: string }>;
     for (const row of placements) {
       const record = JSON.parse(row.record_json) as ExistingPlacement;
-      if (record.blockId === blockId) this.rememberBlockConnectionAttempts(blockId, [...record.attempted, ...record.confirmed], `existing:${record.id}`);
+      this.rememberBlockConnectionAttempts(blockId, [...record.attempted, ...record.confirmed], `existing:${record.id}`);
     }
     return resolved;
   }
