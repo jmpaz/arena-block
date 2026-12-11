@@ -285,9 +285,10 @@ export class RemoteSaveManager {
     const originalConnection = original && this.location(original).connectionId;
     const evidence = originalConnection ? undefined : await this.placement(scope.inboxChannelId, receipt.blockId, signal);
     if (!originalConnection && !evidence) throw new Error("Default placement is unconfirmed; event metadata was not written");
-    const connectionId = originalConnection
+    let current = originalConnection
       ? await this.knownInboxConnection(original, receipt.blockId, signal)
-      : original ? await this.verifyConnection(original, evidence!, receipt.blockId, signal) : id(evidence?.id);
+      : original ? await this.verifyConnection(original, evidence!, signal) : await this.client.connection(id(evidence!.id)!, signal);
+    const connectionId = originalConnection ?? id(evidence?.id);
     if (!connectionId) throw new Error("Inbox placement has no verified connection ID");
     const patch: Metadata = {
       ab_latest_save_id: event.saveId,
@@ -295,14 +296,14 @@ export class RemoteSaveManager {
       ab_latest_receipt_id: receipt.id,
       ab_latest_event_kind: original ? "reused_block" : "legacy_block",
     };
-    let current = await this.client.connection(connectionId, signal);
     if (id(current.id) !== connectionId || id(object(current.connected_by)?.id) !== scope.accountId)
       throw new Error("Inbox connection actor changed before event metadata update");
     this.validateEventMetadata(event, receipt, (current.metadata ?? {}) as Metadata, patch, original);
     event.state = "pending"; event.connectionId = connectionId; this.store.saveRemoteSaveEvent(event);
-    if (!Object.entries(patch).every(([key, value]) => object(current.metadata)?.[key] === value))
-      await this.client.updateConnectionMetadata(connectionId, patch, signal);
-    current = await this.client.connection(connectionId, signal);
+    if (!Object.entries(patch).every(([key, value]) => object(current.metadata)?.[key] === value)) {
+      await this.client.updateConnectionMetadata(connectionId, patch, signal, current);
+      current = await this.client.connection(connectionId, signal);
+    }
     if (id(current.id) !== connectionId || id(object(current.connected_by)?.id) !== scope.accountId)
       throw new Error("Inbox connection actor changed during event metadata readback");
     const metadata = (current.metadata ?? {}) as Metadata;
@@ -408,11 +409,11 @@ export class RemoteSaveManager {
     if (!scan.complete || matches.length !== 1 || !id(matches[0]?.id)) throw Object.assign(new Error("Creation outcome remains unknown after bounded inbox reconciliation; no new block was created"), { attempt });
     const blockId = id(matches[0]!.id)!;
     if (record.blockId && record.blockId !== blockId) throw new Error("Reconciled block conflicts with the durable known block");
-    await this.verifyConnection(record, object(matches[0]!.connection)!, blockId, signal, false);
+    await this.verifyConnection(record, object(matches[0]!.connection)!, signal, false);
     return blockId;
   }
 
-  private async verifyConnection(record: RemoteSaveRecord, evidence: Json, blockId: number, signal?: AbortSignal, allowRepair = true): Promise<number> {
+  private async verifyConnection(record: RemoteSaveRecord, evidence: Json, signal?: AbortSignal, allowRepair = true): Promise<Json> {
     const connectionId = id(evidence.id);
     if (!connectionId) throw new Error("Missing verified inbox connection ID");
     const connection = await this.client.connection(connectionId, signal);
@@ -425,21 +426,22 @@ export class RemoteSaveManager {
     const matches = Object.entries(proposed).every(([key, value]) => current[key] === value);
     if (!matches) {
       if (!allowRepair) throw new Error("Reconciled save metadata is incomplete; creation outcome remains unknown");
-      await this.client.updateConnectionMetadata(connectionId, proposed, signal);
+      await this.client.updateConnectionMetadata(connectionId, proposed, signal, connection);
       const verified = await this.client.connection(connectionId, signal);
       this.assertReadback(record, verified, connectionId);
+      return verified;
     }
-    return connectionId;
+    return connection;
   }
 
   /** A recorded connection needs current block membership, without enumerating a growing Inbox. */
-  private async knownInboxConnection(record: RemoteSaveRecord, blockId: number, signal?: AbortSignal): Promise<number> {
+  private async knownInboxConnection(record: RemoteSaveRecord, blockId: number, signal?: AbortSignal): Promise<Json> {
     const location = this.location(record);
     if (!location.connectionId || !(await this.client.completeBlockConnections(blockId, signal)).has(location.channelId))
       throw new Error("Recorded Inbox connection has no confirmed block membership");
     const connection = await this.client.connection(location.connectionId, signal);
     this.assertReadback(record, connection, location.connectionId);
-    return location.connectionId;
+    return connection;
   }
 
   private assertReadback(record: RemoteSaveRecord, connection: Json, connectionId: number): void {
@@ -461,14 +463,19 @@ export class RemoteSaveManager {
       await this.authorizeChannels(ids, signal);
       // Resolve the first Inbox connection by contents, then use its durable ID and
       // block-scoped membership on later saves as the Inbox grows.
-      let connectionId: number;
-      if (location.connectionId) connectionId = await this.knownInboxConnection(record, receipt.blockId, signal);
+      let before: Json;
+      if (location.connectionId) before = await this.knownInboxConnection(record, receipt.blockId, signal);
       else {
         const inbox = await this.placement(location.channelId, receipt.blockId, signal);
         if (!inbox) throw new Error("Initial inbox placement is unconfirmed; no duplicate connect was attempted");
-        connectionId = await this.verifyConnection(record, inbox, receipt.blockId, signal);
-        record.connectionId = connectionId;
+        if (ids.length === 1 && id(object(inbox.connected_by)?.id) === record.intent.accountId
+          && Object.entries(record.intent.metadata).every(([key, value]) => object(inbox.metadata)?.[key] === value)) {
+          this.assertReadback(record, inbox, id(inbox.id)!);
+          before = inbox;
+        } else before = await this.verifyConnection(record, inbox, signal);
+        record.connectionId = id(before.id)!;
       }
+      const connectionId = id(before.id)!;
       const observed = new Map<number, number>();
       observed.set(location.channelId, connectionId);
       // Read the complete block connection list before scheduling missing placements.
@@ -484,7 +491,8 @@ export class RemoteSaveManager {
       const missing = ids.filter(channelId => !observed.has(channelId));
       for (const channelId of missing) {
         // Another client may have connected the block since the first read.
-        if ((await this.client.completeBlockConnections(receipt.blockId, signal)).has(channelId)) {
+        if ((location.connectionId || observed.size > 1)
+          && (await this.client.completeBlockConnections(receipt.blockId, signal)).has(channelId)) {
           const connection = await this.placement(channelId, receipt.blockId, signal);
           if (!connection) throw new Error("Block membership has no matching channel connection ID; no new placement was attempted");
           observed.set(channelId, id(connection.id)!);
@@ -506,11 +514,13 @@ export class RemoteSaveManager {
       }
       this.store.rememberBlockConnectionAttempts(receipt.blockId, [...observed.keys()], `save:${record.saveId}`);
       const patch: Metadata = { ab_result_status: "verified", ab_block_id: receipt.blockId, ab_receipt_id: receipt.id };
-      const before = await this.client.connection(connectionId, signal);
-      initialProvenancePatch((before.metadata ?? {}) as Metadata, record.intent.metadata);
-      if (!Object.entries(patch).every(([key, value]) => object(before.metadata)?.[key] === value)) await this.client.updateConnectionMetadata(connectionId, patch, signal);
-      const after = await this.client.connection(connectionId, signal);
+      let after = missing.length ? await this.client.connection(connectionId, signal) : before;
       this.assertReadback(record, after, connectionId);
+      if (!Object.entries(patch).every(([key, value]) => object(after.metadata)?.[key] === value)) {
+        await this.client.updateConnectionMetadata(connectionId, patch, signal, after);
+        after = await this.client.connection(connectionId, signal);
+        this.assertReadback(record, after, connectionId);
+      }
       if (!Object.entries(patch).every(([key, value]) => object(after.metadata)?.[key] === value)) throw new Error("Provenance outcome update remains pending");
       record.state = "verified"; this.store.saveRemoteSave(record);
       if (location.migration) this.store.updateReceipt(receipt.id, value => ({ ...value,

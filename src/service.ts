@@ -138,14 +138,14 @@ export function createService(config: ServiceConfig, dependencies: { client?: Ar
   const store = new ArenaBlockStore(join(config.stateDirectory, "arena-block.sqlite"), { private: Boolean(config.remoteProvenance) });
   const resolver = new SocialResolver();
   const client = dependencies.client ?? new ArenaClient(config.arenaToken, config.arenaApiBase);
+  const channelIndex = new ChannelIndex(config.stateDirectory);
   const publisher = new ArenaPublisher(client, store, {
     publicBaseUrl: config.publicBaseUrl,
     mediaDirectory: config.mediaDirectory,
-    remoteProvenance: config.remoteProvenance,
+    remoteProvenance: config.remoteProvenance, channelIndex,
     ...(dependencies.render ? { render: dependencies.render } : {}),
   });
   const saves = new SaveGateway(client, publisher, store, { profile: config.credential?.profile ?? "shared", expectedAccountId: config.credential?.expectedAccountId ?? config.remoteProvenance?.expectedAccountId }, config.remoteProvenance);
-  const channelIndex = new ChannelIndex(config.stateDirectory);
   const existingPlacer = new ExistingBlockPlacer(client, store);
   let accountCache: { id: number; expiresAt: number } | undefined;
   const pickerAccount = async (signal: AbortSignal): Promise<number> => {

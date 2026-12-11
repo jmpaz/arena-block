@@ -1,3 +1,5 @@
+import type { ChannelIndex } from "./channel-index.ts";
+import { arenaReads, withArenaReads } from "./arena-read-scope.ts";
 import { verifyPublication, arenaImageUrl } from "../packages/core/verification.ts";
 import type { BlockPlan, PublicationReceipt, PublishRequest } from "./types.ts";
 import { publishRequestSchema } from "./types.ts";
@@ -70,12 +72,42 @@ export class ArenaClient {
     return data(await this.request("POST", "/blocks", payload, signal));
   }
 
+  private readResource(path: string, signal?: AbortSignal): Promise<Json> {
+    signal?.throwIfAborted();
+    const cache = arenaReads(this)?.pending;
+    const cached = cache?.get(path);
+    if (cached) return cached;
+    const read = this.request("GET", path, undefined, signal).then(data).catch(error => {
+      cache?.delete(path);
+      throw error;
+    });
+    cache?.set(path, read);
+    return read;
+  }
+
   async me(signal?: AbortSignal): Promise<Json> {
-    return data(await this.request("GET", "/me", undefined, signal));
+    return this.readResource("/me", signal);
+  }
+
+  private rememberLabel(channel: Json, ref: string): void {
+    const id = number(channel.id), title = string(channel.title), slug = string(channel.slug);
+    const labels = arenaReads(this)?.labels;
+    if (labels && id && slug && title) {
+      for (const key of [ref, String(id), slug]) labels.set(key, { ref: key, id, title, slug });
+    }
   }
 
   async channel(id: string | number, signal?: AbortSignal): Promise<Json> {
-    return data(await this.request("GET", `/channels/${encodeURIComponent(id)}`, undefined, signal));
+    const channel = await this.readResource(`/channels/${encodeURIComponent(id)}`, signal);
+    const channelId = number(channel.id);
+    if (channelId) {
+      const cache = arenaReads(this)?.pending;
+      cache?.set(`/channels/${channelId}`, Promise.resolve(channel));
+      if (typeof channel.slug === "string" && !/^\d+$/.test(channel.slug))
+        cache?.set(`/channels/${encodeURIComponent(channel.slug)}`, Promise.resolve(channel));
+      this.rememberLabel(channel, String(id));
+    }
+    return channel;
   }
 
   /** Read a page of the authenticated owner's channels; never searches another account. */
@@ -165,7 +197,7 @@ export class ArenaClient {
     if (destinations.some(destination => /^\d+$/.test(destination) && (!Number.isSafeInteger(Number(destination)) || Number(destination) <= 0))) throw new Error("Invalid numeric channel ID");
     return [...new Set(await Promise.all([...new Set(destinations)].map(async (destination) => {
       if (/^\d+$/.test(destination)) return Number(destination);
-      const channel = data(await this.request("GET", `/channels/${encodeURIComponent(destination)}`, undefined, signal));
+      const channel = await this.channel(destination, signal);
       const id = number(channel.id);
       if (!id) throw new Error(`Are.na channel has no ID: ${destination}`);
       return id;
@@ -189,6 +221,7 @@ export class ArenaClient {
       const channel = object(value);
       const channelId = number(channel?.id);
       const slug = string(channel?.slug);
+      if (channel && slug) this.rememberLabel(channel, slug);
       return channelId && slug ? [{ channelId, slug }] : [];
     });
   }
@@ -215,11 +248,11 @@ export class ArenaClient {
   async connectionId(blockId: number, channel: string, signal?: AbortSignal): Promise<number | undefined> {
     let page = 1;
     while (true) {
-      const response = object(await this.request("GET", `/channels/${encodeURIComponent(channel)}/contents?per=100&page=${page}`, undefined, signal));
+      const response = object(await this.request("GET", `/channels/${encodeURIComponent(channel)}/contents?per=100&page=${page}&sort=position_desc`, undefined, signal));
       const values = Array.isArray(response?.data) ? response.data : [];
       for (const value of values) {
         const content = object(value);
-        if (number(content?.id) !== blockId) continue;
+        if (content?.type === "Channel" || number(content?.id) !== blockId) continue;
         return number(object(content?.connection)?.id);
       }
       const totalPages = number(object(response?.meta)?.total_pages) ?? 1;
@@ -252,9 +285,10 @@ export class ArenaClient {
   }
 
   /** Validate the resulting object too; an existing connection may already be near its limits. */
-  async updateConnectionMetadata(id: number, patch: MetadataPatch, signal?: AbortSignal): Promise<Json> {
+  async updateConnectionMetadata(id: number, patch: MetadataPatch, signal?: AbortSignal, known?: Json): Promise<Json> {
     validateMetadata(patch, true);
-    const current = await this.connection(id, signal);
+    const current = known ?? await this.connection(id, signal);
+    if (current.id !== id) throw new Error("Connection metadata belongs to another connection");
     mergedMetadata((current.metadata ?? {}) as Metadata, patch);
     return data(await this.request("PUT", `/connections/${id}`, { metadata: patch }, signal));
   }
@@ -271,6 +305,7 @@ export type PublisherConfig = {
   pollIntervalMs?: number;
   render?: typeof renderPlan;
   remoteProvenance?: RemoteProvenancePolicy;
+  channelIndex?: ChannelIndex;
 };
 
 function blockDescription(plan: BlockPlan): string | undefined {
@@ -319,7 +354,7 @@ export class ArenaPublisher {
     const running = this.locks.get(key);
     // Serialize requests, but keep each caller's destinations and cancellation.
     const operation = (running ? running.catch(() => undefined) : Promise.resolve())
-      .then(action)
+      .then(() => withArenaReads(action))
       .finally(() => { if (this.locks.get(key) === operation) this.locks.delete(key); });
     this.locks.set(key, operation);
     return operation;
@@ -544,8 +579,20 @@ export class ArenaPublisher {
   private async place(receipt: PublicationReceipt, destinations: string[], signal?: AbortSignal): Promise<PublicationReceipt> {
     receipt = this.store.updateReceipt(receipt.id, current => ({ ...current, stage: "connecting", updatedAt: new Date().toISOString() }));
     try {
-      await this.ensureConnections(receipt, destinations, signal);
+      const placed = await this.ensureConnections(receipt, destinations, signal);
+      const labels = new Map((placed.channelLabels ?? []).map(label => [label.ref, label]));
+      for (const [ref, label] of arenaReads(this.client)?.labels ?? []) labels.set(ref, label);
+      const missing = placed.destinations.filter(ref => !labels.has(ref));
+      const account = missing.length && this.store.saveAccountScope();
+      if (account && this.config.channelIndex) {
+        try {
+          for (const { id, slug, title } of this.config.channelIndex.read(account.accountId).channels) {
+            for (const ref of [String(id), slug]) if (missing.includes(ref)) labels.set(ref, { ref, id, slug, title });
+          }
+        } catch {}
+      }
       return this.store.updateReceipt(receipt.id, current => ({ ...current,
+        channelLabels: current.destinations.flatMap(ref => labels.get(ref) ?? current.channelLabels?.find(label => label.ref === ref) ?? []),
         stage: current.pendingDestinations?.length ? "connecting" : undefined,
         error: current.pendingDestinations?.length ? current.error : undefined,
         updatedAt: new Date().toISOString() }));
@@ -566,22 +613,28 @@ export class ArenaPublisher {
     const has = (rows: Awaited<ReturnType<ArenaClient["connections"]>>, destination: string) => rows.some(row => row.slug === destination || String(row.channelId) === destination);
     await this.importLegacyPlacementAttempts(receipt, signal);
     const handled = new Set<number>();
+    const createdIds = new Map<string, number>();
+    const initialRevision = this.store.receiptSnapshot(receipt.id).revision;
+    let membership = await this.client.connections(receipt.blockId, signal);
     for (const destination of expected) {
       signal?.throwIfAborted();
       const channelId = (await this.client.channelIds([destination], signal))[0]!;
       if (handled.has(channelId)) continue;
       handled.add(channelId);
-      const current = await this.client.connections(receipt.blockId, signal);
-      if (!has(current, destination)) {
+      if (!has(membership, destination)) {
         const metadata = await this.remote.initialEventPlacement(receipt, channelId, signal);
         signal?.throwIfAborted();
         if (!this.store.reservePlacementAttempt(receipt.id, channelId))
           throw new Error("A previously attempted placement remains unconfirmed; no duplicate connect was attempted");
         signal?.throwIfAborted();
         if (metadata) await this.client.connectWithMetadata(receipt.blockId, [{ id: channelId, metadata }], signal);
-        else await this.client.connect(receipt.blockId, [destination], signal);
-        const after = await this.client.connections(receipt.blockId, signal);
-        if (!has(after, destination)) throw new Error("Are.na did not retain the attempted channel connection; later placements were not sent");
+        else {
+          const ids = await this.client.connect(receipt.blockId, [destination], signal);
+          if (ids.length === 1 && Number.isSafeInteger(ids[0]) && ids[0]! > 0 && !receipt.connectionIds.includes(ids[0]!)) createdIds.set(destination, ids[0]!);
+        }
+        membership = await this.client.connections(receipt.blockId, signal);
+        if (!membership.some(row => row.channelId === channelId)) createdIds.delete(destination);
+        if (!has(membership, destination)) throw new Error("Are.na did not retain the attempted channel connection; later placements were not sent");
       }
       this.store.rememberBlockConnectionAttempts(receipt.blockId, [channelId], `receipt:${receipt.id}`);
       await this.remote.verifyInitialEventPlacement(receipt, channelId, signal);
@@ -589,12 +642,14 @@ export class ArenaPublisher {
     for (let retry = 0; retry < 20; retry++) {
       signal?.throwIfAborted();
       const snapshot = this.store.receiptSnapshot(receipt.id);
-      const current = await this.client.connections(receipt.blockId, signal);
+      const current = snapshot.revision === initialRevision ? membership : await this.client.connections(receipt.blockId, signal);
       const known = [...new Set([...snapshot.receipt.destinations, ...(snapshot.receipt.pendingDestinations ?? [])])];
       const confirmed = known.filter(destination => has(current, destination));
-      const ids = await this.connectionIds(receipt.blockId, confirmed, signal);
-      const next = this.store.confirmPlacements(receipt.id, snapshot.revision, confirmed, ids);
-      if (!next) continue; // Another instance changed state: refresh reads, never repeat the POST.
+      const ids = await Promise.all(confirmed.map(destination =>
+        createdIds.get(destination) ?? this.client.connectionId(receipt.blockId, destination, signal)));
+      if (ids.some(id => id === undefined)) throw new Error("Unable to resolve every Are.na connection ID");
+      const next = this.store.confirmPlacements(receipt.id, snapshot.revision, confirmed, ids as number[]);
+      if (!next) { createdIds.clear(); continue; }
       if (expected.some(destination => !has(current, destination))) throw new Error("Are.na did not retain every requested channel connection");
       return next;
     }
@@ -605,14 +660,13 @@ export class ArenaPublisher {
     return publicationPayload(plan, this.config.publicBaseUrl, media, channelIds);
   }
 
-  private async connectionIds(blockId: number, destinations: string[], signal?: AbortSignal): Promise<number[]> {
-    const ids = await Promise.all(destinations.map((destination) => this.client.connectionId(blockId, destination, signal)));
-    if (ids.some((id) => id === undefined)) throw new Error("Unable to resolve every Are.na connection ID");
-    return ids as number[];
-  }
-
   private async awaitAvailable(blockId: number, signal?: AbortSignal): Promise<Json> {
     const deadline = Date.now() + (this.config.verifyTimeoutMs ?? 120_000);
+    let delay = 200;
+    const backoff = async () => {
+      await wait(Math.min(this.config.pollIntervalMs ?? delay, Math.max(0, deadline - Date.now())), signal);
+      delay = Math.min(1500, delay * 2);
+    };
     while (Date.now() < deadline) {
       signal?.throwIfAborted();
       let block: Json;
@@ -620,7 +674,7 @@ export class ArenaPublisher {
       catch (error) {
         if (!(error instanceof TypeError) && !(error instanceof DOMException && error.name === "TimeoutError")
           && !(error instanceof ArenaRequestError && (error.status === 429 || error.status >= 500))) throw error;
-        await wait(this.config.pollIntervalMs ?? 1500, signal);
+        await backoff();
         continue;
       }
       const state = string(block.state);
@@ -633,7 +687,7 @@ export class ArenaPublisher {
           : "content remains unverified";
         throw new Error(`Are.na block processing failed for retained block ${blockId}; ${detail}; check channel placements separately; no replacement block was created`);
       }
-      await wait(this.config.pollIntervalMs ?? 1500, signal);
+      await backoff();
     }
     throw new Error("Timed out waiting for Are.na block processing");
   }

@@ -247,7 +247,7 @@ async function channelDisplay(daemon: ArenaBlockClient, receipt: PublicationRece
   const refs = [...new Set([...receipt.destinations, ...(receipt.pendingDestinations ?? [])])];
   if (!refs.length) return {};
   try {
-    const labels = await daemon.channelLabels(refs, AbortSignal.timeout(1800));
+    const labels = receipt.channelLabels ?? await daemon.channelLabels(refs, AbortSignal.timeout(1800));
     return {
       channelNames: Object.fromEntries(labels.map(value => [value.ref, value.title])),
       channelIds: Object.fromEntries(labels.map(value => [value.ref, value.id])),

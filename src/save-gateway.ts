@@ -1,3 +1,4 @@
+import { withArenaReads } from "./arena-read-scope.ts";
 import { z } from "zod";
 import { isDeepStrictEqual } from "node:util";
 import { blockPlanSchema, publicationStateSchema, type PublishRequest } from "./types.ts";
@@ -129,7 +130,7 @@ export class SaveGateway {
     const abort = () => controller.abort(signal?.reason);
     if (signal?.aborted) abort(); else signal?.addEventListener("abort", abort, { once: true });
     // Install the operation before authorization reads so a concurrent cancellation can reach it.
-    const pending = Promise.resolve().then(async () => {
+    const pending = Promise.resolve().then(() => withArenaReads(async () => {
       bounded.throwIfAborted();
       const me = await this.client.me(bounded);
       const accountId = z.number().int().positive().safe().parse(me.id);
@@ -185,7 +186,7 @@ export class SaveGateway {
         ...(remoteMode ? { remoteSave: { snapshot, snapshotSha256, mode: remoteMode } } : {}) };
       publishingStarted = true;
       await this.publisher.publish(request, bounded);
-    }).catch(error => {
+    })).catch(error => {
       const context = this.store.saveContext(id);
       if (context) {
         const code = error && typeof error === "object" && "code" in error ? error.code : undefined;

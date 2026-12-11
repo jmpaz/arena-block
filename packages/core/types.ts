@@ -424,6 +424,7 @@ export const publicationReceiptSchema = z.object({
   blockUrl: z.url(),
   destinations: z.array(z.string()),
   connectionIds: z.array(z.number().int().positive()),
+  channelLabels: z.array(z.object({ ref: z.string(), id: z.number().int().positive(), title: z.string(), slug: z.string() })).optional(),
   status: z.enum(["publishing", "verified", "rolled_back", "rollback_failed", "needs_attention"]),
   stage: z.enum(["processing", "updating", "verifying", "connecting"]).optional(),
   pendingDestinations: z.array(z.string()).optional(),

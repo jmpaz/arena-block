@@ -438,6 +438,22 @@ describe("private remote provenance publisher integration", () => {
     await expect(publisher.publish({ ...input, force: true, remoteSave: undefined })).rejects.toThrow("Authenticated");
     expect(api.calls.filter(call => call.method === "PUT")).toHaveLength(before); expect(api.creates()).toBe(1); store.close();
   });
+  test("a changed original during extra placement prevents a result metadata write", async () => {
+    const { api, store, directory } = await harness();
+    const client = new ArenaClient("fixture", "https://arena.invalid/v3", async (input, init) => {
+      const response = await api.fetch(input, init);
+      if (init?.method === "POST" && String(input).endsWith("/connections"))
+        api.rows[0]!.connection.metadata.ab_save_id = crypto.randomUUID();
+      return response;
+    });
+    const publisher = new ArenaPublisher(client, store, { publicBaseUrl: "https://fixture.invalid", mediaDirectory: directory,
+      render: async () => undefined, remoteProvenance: policy });
+    try {
+      await expect(publisher.publish(request())).rejects.toThrow("different save snapshot");
+      expect(api.connects()).toBe(1);
+      expect(api.puts()).toBe(0);
+    } finally { store.close(); }
+  });
   test("concurrent snapshot or actor corruption in final readback cannot be marked verified", async () => {
     for (const fault of ["hash", "actor"]) {
       const { api, store, directory } = await harness();
