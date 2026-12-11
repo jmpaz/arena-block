@@ -170,7 +170,11 @@ function wait(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-const DEFAULT_THREAD_RETRY_DELAYS_MS = [150, 250, 400, 600, 900];
+const DEFAULT_THREAD_RETRY_DELAYS_MS = [150, 300, 500, 800, 1200, 1600];
+// FxEmbed caches single-tweet fallbacks (thread: null) under the thread status cache key
+// for 60s keyed by `lang`. Stepping through 3-letter non-translatable ISO codes bypasses
+// a poisoned cache bucket without triggering FxEmbed's 2/5-char translation path.
+const THREAD_FRESH_LANG_BUCKETS = ["und", "zxx", "unk", "qme", "qst", "qam", "qct", "qht"];
 
 export class XProvider implements SocialProvider {
   private readonly cache = new Map<string, { tweet: Json; expiresAt: number }>();
@@ -189,11 +193,14 @@ export class XProvider implements SocialProvider {
     source: Extract<ParsedSource, { provider: "x" }>,
     bounded: AbortSignal,
   ): Promise<{ payload: Json; status: Json; chain: unknown[] }> {
+    let cacheBucket = 0;
     for (let attempt = 0; ; attempt++) {
       const canRetry = attempt < this.threadRetryDelaysMs.length;
+      const lang = cacheBucket > 0 ? THREAD_FRESH_LANG_BUCKETS[(cacheBucket - 1) % THREAD_FRESH_LANG_BUCKETS.length] : undefined;
+      const url = `${this.apiBase}/2/thread/${source.id}${lang ? `?lang=${lang}` : ""}`;
       let response: Response;
       try {
-        response = await this.fetcher(`${this.apiBase}/2/thread/${source.id}`, {
+        response = await this.fetcher(url, {
           headers: { accept: "application/json", "user-agent": "arena-block/0.1" },
           signal: bounded, redirect: "error", credentials: "omit",
         });
@@ -231,9 +238,10 @@ export class XProvider implements SocialProvider {
       const statusId = tweetId(status);
       if (statusId !== source.id) throw new SourceReadError(`x.com thread discovery returned a different source post (requested ${source.id}, received ${statusId ?? "none"})`);
       const chain = payload?.thread;
-      // FxTwitter's /2/thread endpoint intermittently returns HTTP 200 with a valid
-      // status and thread: null (or []) when an upstream worker misses thread replies.
-      if ((!Array.isArray(chain) || !chain.length) && canRetry) {
+      // FxTwitter's /2/thread endpoint intermittently falls back to a single-tweet lookup
+      // (thread: null) and caches that response for 60s under the active `lang` key.
+      if ((chain === null || (Array.isArray(chain) && !chain.length)) && canRetry) {
+        cacheBucket++;
         await wait(this.threadRetryDelaysMs[attempt]!, bounded);
         continue;
       }

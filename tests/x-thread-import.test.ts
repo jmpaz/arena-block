@@ -144,34 +144,49 @@ test("x.com thread failures identify access, discovery, pagination, source misma
 
 test("x.com thread discovery retries transient thread:null, empty thread, and 5xx responses", async () => {
   const source = parseSource(`https://x.com/mathmaker/status/${ids[1]}`);
-  let calls = 0;
-  const nullThenOk = new XProvider("https://source.test", async () => {
-    calls++;
-    if (calls <= 2) return Response.json({ code: 200, status: tweets[1], thread: null });
+  const seenUrls: string[] = [];
+  const nullThenOk = new XProvider("https://source.test", async input => {
+    seenUrls.push(String(input));
+    if (seenUrls.length <= 2) return Response.json({ code: 200, status: tweets[1], thread: null });
     return Response.json({ code: 200, status: tweets[1], thread: tweets });
   }, { threadRetryDelaysMs: [0, 0, 0] });
   const recovered = await nullThenOk.discoverLinear(source);
-  expect(calls).toBe(3);
+  expect(seenUrls).toEqual([
+    `https://source.test/2/thread/${ids[1]}`,
+    `https://source.test/2/thread/${ids[1]}?lang=und`,
+    `https://source.test/2/thread/${ids[1]}?lang=zxx`,
+  ]);
   expect(recovered.posts.map(post => post.id)).toEqual(ids);
 
-  calls = 0;
-  const emptyThenOk = new XProvider("https://source.test", async () => {
+  let calls = 0;
+  const emptyUrls: string[] = [];
+  const emptyThenOk = new XProvider("https://source.test", async input => {
+    emptyUrls.push(String(input));
     calls++;
     if (calls === 1) return Response.json({ code: 200, status: tweets[1], thread: [] });
     return Response.json({ code: 200, status: tweets[1], thread: tweets });
   }, { threadRetryDelaysMs: [0, 0] });
   expect((await emptyThenOk.discoverLinear(source)).posts.map(post => post.id)).toEqual(ids);
-  expect(calls).toBe(2);
+  expect(emptyUrls).toEqual([
+    `https://source.test/2/thread/${ids[1]}`,
+    `https://source.test/2/thread/${ids[1]}?lang=und`,
+  ]);
 
   calls = 0;
-  const serverErrThenOk = new XProvider("https://source.test", async () => {
+  const errUrls: string[] = [];
+  const serverErrThenOk = new XProvider("https://source.test", async input => {
+    errUrls.push(String(input));
     calls++;
     if (calls === 1) return new Response("bad gateway", { status: 502 });
     if (calls === 2) return Response.json({ code: 503, status: null, thread: null });
     return Response.json({ code: 200, status: tweets[1], thread: tweets });
   }, { threadRetryDelaysMs: [0, 0, 0] });
   expect((await serverErrThenOk.discoverLinear(source)).posts.map(post => post.id)).toEqual(ids);
-  expect(calls).toBe(3);
+  expect(errUrls).toEqual([
+    `https://source.test/2/thread/${ids[1]}`,
+    `https://source.test/2/thread/${ids[1]}`,
+    `https://source.test/2/thread/${ids[1]}`,
+  ]);
 
   calls = 0;
   const alwaysNull = new XProvider("https://source.test", async () => {
