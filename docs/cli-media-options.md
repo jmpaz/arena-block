@@ -21,6 +21,8 @@ New mosaics default to **Balanced**. It keeps an existing compact arrangement wh
 
 Choose an alternative with `--mosaic-layout balanced|source-order|compact`. **Source order** always arranges contiguous items in rows, read left to right and top to bottom. **Compact** uses the previous arrangement strategy, including its tile-size fallback. The app and browser editor offer the same three choices and a still preview; videos appear as posters. This preview uses reported source dimensions, so decoded media can differ. Check the rendered output for motion and small text.
 
+A single progressive H.264 clip can retain its encoded video and AAC soundtrack when its dimensions, frame rate and audio match the recipe and its fast-start MP4 fits the upload budget. Multi-video captures play together in the planned tile layout. A single baseline JPEG without embedded metadata can retain its original bytes. Other stills are normalized to the JPEG cover format used by publication receipts.
+
 An editor shows **Current layout** until you make an explicit choice. This lets you apply Balanced to an older retained plan as well as choose another arrangement.
 
 ```sh

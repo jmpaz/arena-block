@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { mkdir, readdir, rm, stat, copyFile } from "node:fs/promises";
+import { mkdir, readdir, rm, stat, copyFile, rename } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createCanvas, loadImage, type Image } from "@napi-rs/canvas";
-import type { BlockPlan, LayoutNode, MediaAsset, MediaKind, ResolvedPost } from "./types.ts";
+import type { BlockPlan, MediaAsset, ResolvedPost } from "./types.ts";
 import { parseSource } from "../packages/core/url.ts";
 import { mediaSources, planMedia } from "../packages/core/media-tree.ts";
 import { blockPlanSchema } from "./types.ts";
@@ -15,6 +15,7 @@ const USER_AGENT = "arena-block/0.1";
 const IMAGE_LONG_EDGE = 4096;
 const IMAGE_MIN_TILE = 256;
 const IMAGE_LIMIT_BYTES = 20 * 1024 * 1024;
+const VIDEO_MAX_FPS = 60;
 const ATTACHMENT_LIMIT_BYTES = 250 * 1024 * 1024;
 const VIDEO_BYTES_PER_MINUTE = 30_000_000;
 const VIDEO_SHORT_CLIP_BYTES = 3_000_000;
@@ -22,7 +23,7 @@ const VIDEO_UPLOAD_MAX_BYTES = 90_000_000;
 const VIDEO_ENCODING_HEADROOM = 0.96;
 const VIDEO_BUFFER_SECONDS = 2;
 const VIDEO_CRF = 20;
-const VIDEO_PRESET = "medium";
+const VIDEO_PRESET = "veryfast";
 const VIDEO_MAX_SOURCE_BYTES = 750 * 1024 * 1024;
 export class MediaBudgetError extends Error { readonly code = "media_budget"; }
 export class MediaInspectionError extends Error {
@@ -51,9 +52,10 @@ function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
-import { captureRenderRecipe, tileRects, even, type Rect, type Size, type Probe, type Mosaic } from "../packages/core/render-recipe.ts";
+import { captureRenderRecipe, tileRects, type Rect, type Probe, type Mosaic } from "../packages/core/render-recipe.ts";
 export type { Rect, Size, Probe, Mosaic, Tile } from "../packages/core/render-recipe.ts";
-type Staged = { item: MediaAsset; path: string; probe?: Probe };
+type UploadVideo = Awaited<ReturnType<typeof inspectUploadVideo>>;
+type Staged = { item: MediaAsset; path: string; probe?: Probe; inspection?: UploadVideo };
 export { tileRects, even, canvasSize } from "../packages/core/render-recipe.ts";
 
 function assetMap(plan: BlockPlan): Map<string, MediaAsset> {
@@ -82,7 +84,7 @@ async function fetchBytes(url: string, options: RenderOptions): Promise<Uint8Arr
   const deadline = AbortSignal.timeout(options.downloadTimeoutMs ?? 20_000);
   const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
   signal.throwIfAborted();
-  const response = await abortable(fetch(url, { signal, headers: { "user-agent": USER_AGENT } }), signal);
+  const response = await abortable((options.fetcher ?? fetch)(url, { signal, headers: { "user-agent": USER_AGENT } }), signal);
   if (!response.ok) {
     void response.body?.cancel().catch(() => {});
     throw new Error(`Media download returned ${response.status}`);
@@ -124,7 +126,11 @@ async function writeContentAddressed(directory: string, extension: RenderedMedia
   const hash = createHash("sha256").update(bytes).digest("hex");
   const path = join(directory, hash.slice(0, 2), `${hash}.${extension}`);
   await mkdir(dirname(path), { recursive: true });
-  await Bun.write(path, bytes);
+  const temporary = `${path}.${crypto.randomUUID()}.tmp`;
+  try {
+    await Bun.write(temporary, bytes);
+    await rename(temporary, path);
+  } finally { await rm(temporary, { force: true }); }
   return {
     hash,
     path,
@@ -134,11 +140,35 @@ async function writeContentAddressed(directory: string, extension: RenderedMedia
   };
 }
 
+async function storeMediaFile(directory: string, source: string, extension: RenderedMedia["extension"], signal?: AbortSignal): Promise<RenderedMedia> {
+  const hash = createHash("sha256");
+  let size = 0;
+  for await (const chunk of Bun.file(source).stream()) {
+    signal?.throwIfAborted();
+    hash.update(chunk);
+    size += chunk.byteLength;
+  }
+  const digest = hash.digest("hex"), path = join(directory, digest.slice(0, 2), `${digest}.${extension}`);
+  await mkdir(dirname(path), { recursive: true });
+  signal?.throwIfAborted();
+  try { await rename(source, path); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
+    const temporary = `${path}.${crypto.randomUUID()}.tmp`;
+    try {
+      await copyFile(source, temporary);
+      signal?.throwIfAborted();
+      await rename(temporary, path);
+    } finally { await rm(temporary, { force: true }); }
+  }
+  return { hash: digest, size, path, extension, mimeType: FORMAT_MIME[extension] };
+}
+
 type OutputLimit = { path: string; bytes: number; ref: string };
 
-export async function run(argv: string[], signal?: AbortSignal, outputLimit?: OutputLimit): Promise<string> {
+export async function run(argv: string[], signal?: AbortSignal, outputLimit?: OutputLimit, stdin?: Uint8Array): Promise<string> {
   signal?.throwIfAborted();
-  const child = Bun.spawn(argv, { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const child = Bun.spawn(argv, { stdin: stdin ?? "ignore", stdout: "pipe", stderr: "pipe" });
   const abort = () => child.kill("SIGKILL");
   signal?.addEventListener("abort", abort, { once: true });
   if (signal?.aborted) abort();
@@ -149,7 +179,7 @@ export async function run(argv: string[], signal?: AbortSignal, outputLimit?: Ou
     }).catch(() => {}); // The output file may not exist until ffmpeg opens it.
   }, 100);
   const pending = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-  const [stdout, stderr, status] = await (signal ? abortable(pending, signal) : pending)
+  const [stdout, stderr, status] = await pending
     .finally(() => { signal?.removeEventListener("abort", abort); if (monitor) clearInterval(monitor); });
   signal?.throwIfAborted();
   const finalSize = outputLimit ? (await stat(outputLimit.path).catch(() => undefined))?.size : undefined;
@@ -196,6 +226,7 @@ type UploadStream = {
   codec_name: string;
   profile?: string;
   pix_fmt?: string;
+  field_order?: string;
   width?: number;
   height?: number;
   sample_aspect_ratio?: string;
@@ -204,6 +235,7 @@ type UploadStream = {
   bit_rate?: string;
   avg_frame_rate?: string;
   r_frame_rate?: string;
+  channels?: number;
   disposition?: { attached_pic?: number };
   side_data_list?: { rotation?: number }[];
 };
@@ -211,18 +243,49 @@ type UploadStream = {
 async function inspectUploadVideo(path: string, signal?: AbortSignal) {
   const report = JSON.parse(await run([
     FFPROBE, "-v", "error", "-show_entries",
-    "format=duration:stream=codec_type,codec_name,profile,pix_fmt,width,height,sample_aspect_ratio,start_time,duration,bit_rate,avg_frame_rate,r_frame_rate:stream_disposition=attached_pic:stream_side_data=rotation",
+    "format=duration:stream=codec_type,codec_name,profile,pix_fmt,field_order,width,height,sample_aspect_ratio,start_time,duration,bit_rate,avg_frame_rate,r_frame_rate,channels:stream_disposition=attached_pic:stream_side_data=rotation",
     "-of", "json", path,
-  ], signal)) as { format: { duration: string }; streams: UploadStream[] };
-  const video = report.streams.find(stream => stream.codec_type === "video" && stream.disposition?.attached_pic !== 1);
-  const audio = report.streams.filter(stream => stream.codec_type === "audio");
-  const duration = Number(report.format.duration);
+  ], signal)) as { format?: { duration?: string }; streams?: UploadStream[] };
+  const streams = Array.isArray(report.streams) ? report.streams : [];
+  const video = streams.find(stream => stream.codec_type === "video" && stream.disposition?.attached_pic !== 1);
+  const audio = streams.filter(stream => stream.codec_type === "audio");
+  const duration = Number(report.format?.duration) || Number(video?.duration);
   if (!video?.width || !video.height || !Number.isFinite(duration) || duration <= 0) {
     throw new MediaInspectionError("Rendered video has no measurable dimensions or duration");
   }
   return { ...video, width: video.width, height: video.height, duration, pictureDuration: Number(video.duration),
-    streamCount: report.streams.length, audio,
+    streamCount: streams.length, audio,
     fps: rate(video.avg_frame_rate) || rate(video.r_frame_rate) || 30 };
+}
+
+function canReuseUploadVideo(
+  video: UploadVideo,
+  width: number,
+  height: number,
+  fps: number,
+  duration: number,
+  audioCount: number,
+): boolean {
+  const rFps = rate(video.r_frame_rate);
+  const avgFps = rate(video.avg_frame_rate);
+  return video.audio.length === audioCount
+    && video.streamCount === 1 + audioCount
+    && video.codec_name === "h264"
+    && video.pix_fmt === "yuv420p"
+    && ["Baseline", "Constrained Baseline", "Main", "High"].includes(String(video.profile))
+    && video.field_order === "progressive"
+    && video.width === width
+    && video.height === height
+    && (!video.sample_aspect_ratio || video.sample_aspect_ratio === "1:1")
+    && !video.side_data_list?.some(sideData => sideData.rotation)
+    && rFps > 0 && rFps === avgFps && rFps <= VIDEO_MAX_FPS
+    && Math.abs(video.fps - fps) < 0.001
+    && Number(video.start_time) === 0
+    && Math.abs(video.duration - duration) <= 1 / fps
+    && video.audio.every(stream => Number(stream.start_time) === 0
+      && stream.codec_name === "aac" && stream.profile === "LC"
+      && Number(stream.channels) <= 2
+      && Math.abs(Number(stream.duration) - video.duration) < 0.05);
 }
 
 /** Enforce the final file budget on a fast-start H.264/AAC MP4 in private staging. */
@@ -327,11 +390,18 @@ async function stage(item: MediaAsset, directory: string, options: RenderOptions
   const path = join(directory, `${item.ref}.mp4`);
   await run([
     FFMPEG, "-nostdin", "-loglevel", "error",
-    "-i", item.url, "-c", "copy", "-sn", "-dn", "-movflags", "+faststart", "-y", path,
+    "-i", item.url, "-map_metadata", "-1", "-map_chapters", "-1", "-c", "copy", "-sn", "-dn", "-movflags", "+faststart", "-y", path,
   ], options.signal, { path, bytes: VIDEO_MAX_SOURCE_BYTES, ref: item.ref });
-  const result = await probe(path, options.signal);
+  const inspection = await inspectUploadVideo(path, options.signal);
+  const result: Probe = {
+    width: inspection.width,
+    height: inspection.height,
+    duration: inspection.pictureDuration > 0 ? inspection.pictureDuration : inspection.duration,
+    fps: Math.round(inspection.fps * 1000) / 1000,
+    audio: inspection.audio.length > 0,
+  };
   if (item.acquisition === "substack-public-original") verifyOriginalDuration(item.durationSeconds, result.duration);
-  return { item, path, probe: result };
+  return { item, path, probe: result, inspection };
 }
 
 function verifyOriginalDuration(expected: number | undefined, actual: number): void {
@@ -375,19 +445,55 @@ export function mosaicArguments(mosaic: Mosaic, output: string): string[] {
   ];
 }
 
+function baselineJpegWithoutMetadata(bytes: Uint8Array): boolean {
+  const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (data.length < 4 || data.readUInt16BE(0) !== 0xffd8 || data.readUInt16BE(data.length - 2) !== 0xffd9) return false;
+  let dimensions = false;
+  for (let offset = 2; offset + 4 <= data.length;) {
+    const marker = data.readUInt16BE(offset), length = data.readUInt16BE(offset + 2);
+    if (length < 2 || offset + 2 + length > data.length) return false;
+    if (marker === 0xffda) {
+      const end = data.indexOf(0xff, offset + 2 + length);
+      if (!dimensions || end === -1) return false;
+      for (let i = end; i < data.length - 2; i = data.indexOf(0xff, i + 2)) {
+        if (i < 0 || data[i + 1] !== 0 && !(data[i + 1]! >= 0xd0 && data[i + 1]! <= 0xd7)) return false;
+      }
+      return true;
+    }
+    if (marker === 0xffc0 && length === 17) {
+      const height = data.readUInt16BE(offset + 5), width = data.readUInt16BE(offset + 7);
+      dimensions = data[offset + 4] === 8 && width > 0 && height > 0 && Math.max(width, height) <= IMAGE_LONG_EDGE;
+    } else if (marker === 0xffe0) {
+      if (length !== 16 || data.toString("ascii", offset + 4, offset + 9) !== "JFIF\0") return false;
+    } else if (![0xffdb, 0xffc4, 0xffdd].includes(marker)) return false;
+    offset += 2 + length;
+  }
+  return false;
+}
+
+async function singleImage(url: string, directory: string, options: RenderOptions): Promise<RenderedMedia> {
+  const bytes = await fetchBytes(url, options);
+  if (baselineJpegWithoutMetadata(bytes) && Bun.which(FFMPEG)) {
+    try {
+      await run([FFMPEG, "-v", "error", "-xerror", "-err_detect", "explode", "-f", "mjpeg", "-i", "pipe:0", "-f", "null", "-"],
+        options.signal, undefined, bytes);
+      return writeContentAddressed(directory, "jpg", bytes);
+    } catch { options.signal?.throwIfAborted(); }
+  }
+  const image = await loadImage(bytes);
+  options.signal?.throwIfAborted();
+  const canvas = createCanvas(image.width, image.height);
+  canvas.getContext("2d").drawImage(image, 0, 0);
+  return writeContentAddressed(directory, "jpg", await canvas.encode("jpeg", 92));
+}
+
 async function renderImages(plan: BlockPlan, directory: string, options: RenderOptions): Promise<RenderedMedia> {
   const assets = assetMap(plan);
   const selected = selectedAssets(plan);
-  if (selected.length === 1) {
-    const image = await loadImage(await fetchBytes(selected[0]!.url, options));
-    options.signal?.throwIfAborted();
-    const canvas = createCanvas(image.width, image.height);
-    canvas.getContext("2d").drawImage(image, 0, 0);
-    return writeContentAddressed(directory, "jpg", await canvas.encode("jpeg", 92));
-  }
+  if (selected.length === 1) return singleImage(selected[0]!.url, directory, options);
   if (!plan.block.layout) throw new Error("Image plan has no layout");
-  const images = new Map<string, Image>();
-  await Promise.all(selected.map(async (item) => images.set(item.ref, await loadImage(await fetchBytes(item.url, options)))));
+  const images = new Map(await mapMedia(selected, options, async (item, bounded) =>
+    [item.ref, await loadImage(await fetchBytes(item.url, bounded))] as const));
   options.signal?.throwIfAborted();
   // Match native preparation: source metadata can omit image dimensions, so
   // compute tile geometry from the decoded originals before drawing covers.
@@ -408,11 +514,26 @@ async function renderImages(plan: BlockPlan, directory: string, options: RenderO
 /** Local preview only; publication gives Are.na the original artwork URL directly. */
 async function renderPlaylistArtwork(plan: BlockPlan, directory: string, options: RenderOptions): Promise<RenderedMedia> {
   if (!plan.block.artworkUrl) throw new Error("SoundCloud playlist Image has no source artwork");
-  const image = await loadImage(await fetchBytes(plan.block.artworkUrl, options));
-  options.signal?.throwIfAborted();
-  const canvas = createCanvas(image.width, image.height);
-  canvas.getContext("2d").drawImage(image, 0, 0);
-  return writeContentAddressed(directory, "jpg", await canvas.encode("jpeg", 92));
+  return singleImage(plan.block.artworkUrl, directory, options);
+}
+
+async function mapMedia<T>(items: MediaAsset[], options: RenderOptions, prepare: (item: MediaAsset, options: RenderOptions) => Promise<T>): Promise<T[]> {
+  const controller = new AbortController();
+  const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+  const results: T[] = [];
+  let index = 0;
+  const worker = async () => {
+    try {
+      while (index < items.length) {
+        signal.throwIfAborted();
+        const i = index++;
+        results[i] = await prepare(items[i]!, { ...options, signal });
+      }
+    } catch (error) { controller.abort(error); }
+  };
+  await Promise.all(Array.from({ length: Math.min(items.length, 4) }, worker));
+  signal.throwIfAborted();
+  return results;
 }
 
 async function renderVideo(plan: BlockPlan, directory: string, options: RenderOptions): Promise<RenderedMedia> {
@@ -424,7 +545,7 @@ async function renderVideo(plan: BlockPlan, directory: string, options: RenderOp
     // HEAD and any remote probe share one deadline. A slow HEAD cannot add
     // another full probe window to the user's wait.
     const bounded = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000);
-    const bytes = await videoHeaderSize(item.url, bounded);
+    const bytes = await videoHeaderSize(item.url, bounded, options.fetcher);
     checkKnownVideoBudget(item.ref, item.durationSeconds, bytes);
     return preflightVideo(item, bytes, bounded, options.signal);
   }));
@@ -433,20 +554,15 @@ async function renderVideo(plan: BlockPlan, directory: string, options: RenderOp
   const staging = join(directory, ".staging", crypto.randomUUID());
   await mkdir(staging, { recursive: true });
   try {
-    const staged: Staged[] = [];
     let stagedBytes = 0;
-    for (const item of selected) {
-      const next = await stage(item, staging, options);
-      const size = (await stat(next.path)).size;
+    const staged = await mapMedia(selected, options, async (item, bounded) => {
+      const entry = await stage(item, staging, bounded);
+      const { size } = await stat(entry.path);
       stagedBytes += size;
-      if (stagedBytes > 1024 * 1024 * 1024) throw new MediaBudgetError("Selected media staging exceeds 1 GiB; choose fewer items");
-      if (next.probe) {
-        // Provider duration and HTTP length are hints. Enforce the budget from
-        // the staged bytes and the actual local probe before encoding.
-        checkVideoInputBudget(item.ref, next.probe.duration, size);
-      }
-      staged.push(next);
-    }
+      if (stagedBytes > 1024 ** 3) throw new MediaBudgetError("Selected media staging exceeds 1 GiB; choose fewer items");
+      if (entry.probe) checkVideoInputBudget(item.ref, entry.probe.duration, size);
+      return entry;
+    });
     const probes = Object.fromEntries(staged.flatMap(({ item, probe }) => probe ? [[item.ref, probe]] : []));
     const recipe = captureRenderRecipe(plan, probes)!;
     const duration = recipe.duration!;
@@ -463,32 +579,20 @@ async function renderVideo(plan: BlockPlan, directory: string, options: RenderOp
       tiles: staged.map(({ item, path }) => ({ path, kind: item.kind, rect: recipe.tiles.find(tile => tile.ref === item.ref)!.rect })),
     };
     let output: string | undefined;
-    let inspection: Awaited<ReturnType<typeof inspectUploadVideo>> | undefined;
-    // Staging already remuxed this file with fast start. If the recipe leaves
-    // the picture and soundtrack alone, the staged video is already composed.
-    if (!options.localPreview && staged.length === 1 && staged[0]!.probe) {
-      const input = staged[0]!.path;
-      const video = await inspectUploadVideo(input, options.signal);
-      const tracksMatch = video.audio.length === audio.length && video.streamCount === 1 + audio.length;
-      if (tracksMatch && video.codec_name === "h264" && video.pix_fmt === "yuv420p"
-        && video.width === mosaic.width && video.height === mosaic.height
-        && (!video.sample_aspect_ratio || video.sample_aspect_ratio === "1:1")
-        && !video.side_data_list?.some(sideData => sideData.rotation)
-        && Math.abs(video.fps - fps) < 0.001 && Number(video.start_time) === 0 && Math.abs(video.duration - duration) <= 1 / fps
-        && video.audio.every(stream => stream.codec_name === "aac" && stream.profile === "LC")) {
-        output = input;
-        inspection = video;
-      }
+    let inspection: UploadVideo | undefined;
+    const single = staged.length === 1 ? staged[0] : undefined;
+    if (!options.localPreview && single?.inspection
+      && canReuseUploadVideo(single.inspection, mosaic.width, mosaic.height, fps, duration, audio.length)) {
+      output = single.path;
+      inspection = single.inspection;
     }
     if (!output) {
       output = join(staging, "mosaic.mp4");
       await run([FFMPEG, ...mosaicArguments(mosaic, output)], options.signal);
     }
     if (options.localPreview) {
-      const file = Bun.file(output);
-      if (file.size > ATTACHMENT_LIMIT_BYTES) throw new MediaBudgetError("Rendered video preview exceeds 250 MiB");
-      options.signal?.throwIfAborted();
-      return writeContentAddressed(directory, "mp4", new Uint8Array(await file.arrayBuffer()));
+      if ((await stat(output)).size > ATTACHMENT_LIMIT_BYTES) throw new MediaBudgetError("Rendered video preview exceeds 250 MiB");
+      return await storeMediaFile(directory, output, "mp4", options.signal);
     }
     inspection ??= await inspectUploadVideo(output, options.signal);
     if (!Number.isFinite(inspection.pictureDuration) || Math.abs(inspection.pictureDuration - duration) > Math.max(0.25, 2 / fps)
@@ -496,9 +600,7 @@ async function renderVideo(plan: BlockPlan, directory: string, options: RenderOp
       throw new MediaInspectionError("Video export did not preserve the full picture duration and selected soundtrack. No block creation was attempted.");
     }
     const upload = await fitVideoUpload(output, staging, inspection, options.signal);
-    const bytes = new Uint8Array(await Bun.file(upload).arrayBuffer());
-    options.signal?.throwIfAborted();
-    return writeContentAddressed(directory, "mp4", bytes);
+    return await storeMediaFile(directory, upload, "mp4", options.signal);
   } finally {
     await rm(staging, { recursive: true, force: true });
   }
@@ -569,9 +671,7 @@ async function renderSoundCloudAudio(plan: BlockPlan, directory: string, options
     const actual = Math.max(0, ...times);
     if (!/^progress=end\r?$/m.test(decoded) || !(actual > 0)
       || Math.abs(actual - expectedDuration) > Math.max(1, expectedDuration * 0.02)) throw new Error("SoundCloud decoded audio duration disagrees with its complete source; no damaged audio was saved");
-    const bytes = new Uint8Array(await Bun.file(path).arrayBuffer());
-    signal.throwIfAborted();
-    return writeContentAddressed(directory, extension, bytes);
+    return await storeMediaFile(directory, path, extension, signal);
   } finally {
     await rm(staging, { recursive: true, force: true });
   }
@@ -598,7 +698,7 @@ async function renderSubstackAudio(plan: BlockPlan, directory: string, options: 
   const signal = AbortSignal.any([...(options.signal ? [options.signal] : []), AbortSignal.timeout(options.downloadTimeoutMs ?? 60_000)]);
   const staging = join(directory, ".staging", crypto.randomUUID()); await mkdir(staging, { recursive: true });
   const path = join(staging, "original-audio");
-  const limit = Math.min(VIDEO_LIMIT_BYTES, Math.max(1, options.maximumAudioBytes ?? VIDEO_LIMIT_BYTES));
+  const limit = Math.min(ATTACHMENT_LIMIT_BYTES, Math.max(1, options.maximumAudioBytes ?? ATTACHMENT_LIMIT_BYTES));
   try {
     const response = await abortable((options.fetcher ?? fetch)(asset.url, { credentials: "omit", signal, headers: { accept: "audio/*" } }), signal);
     if (!response.ok || !response.body) throw new Error(`Public Substack audio download returned HTTP ${response.status}`);
@@ -621,12 +721,7 @@ async function renderSubstackAudio(plan: BlockPlan, directory: string, options: 
     const extension = formats.includes("mp3") ? "mp3" : formats.includes("wav") ? "wav" : formats.includes("flac") ? "flac"
       : formats.includes("ogg") ? "ogg" : formats.includes("aac") ? "aac" : formats.includes("m4a") || formats.includes("mp4") ? "m4a" : undefined;
     if (!extension) throw new Error("This public audio format is not supported without conversion");
-    const hash = createHash("sha256"); for await (const chunk of Bun.file(path).stream()) { signal.throwIfAborted(); hash.update(chunk); }
-    signal.throwIfAborted();
-    const digest = hash.digest("hex"), output = join(directory, digest.slice(0, 2), `${digest}.${extension}`);
-    await mkdir(dirname(output), { recursive: true }); signal.throwIfAborted(); await copyFile(path, output);
-    if (signal.aborted) { await rm(output, { force: true }); signal.throwIfAborted(); }
-    return { path: output, hash: digest, extension, mimeType: FORMAT_MIME[extension], size };
+    return await storeMediaFile(directory, path, extension, signal);
   } finally { await rm(staging, { recursive: true, force: true }); }
 }
 
