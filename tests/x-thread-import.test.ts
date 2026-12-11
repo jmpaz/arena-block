@@ -141,3 +141,154 @@ test("x.com thread failures identify access, discovery, pagination, source misma
     status: { ...tweets[1], author: { id: "foreign", screen_name: "foreign" } }, thread: tweets }))
     .discoverLinear(source)).rejects.toThrow(/source author mismatch/);
 });
+
+test("x.com thread discovery retries transient thread:null, empty thread, and 5xx responses", async () => {
+  const source = parseSource(`https://x.com/mathmaker/status/${ids[1]}`);
+  let calls = 0;
+  const nullThenOk = new XProvider("https://source.test", async () => {
+    calls++;
+    if (calls <= 2) return Response.json({ code: 200, status: tweets[1], thread: null });
+    return Response.json({ code: 200, status: tweets[1], thread: tweets });
+  }, { threadRetryDelaysMs: [0, 0, 0] });
+  const recovered = await nullThenOk.discoverLinear(source);
+  expect(calls).toBe(3);
+  expect(recovered.posts.map(post => post.id)).toEqual(ids);
+
+  calls = 0;
+  const emptyThenOk = new XProvider("https://source.test", async () => {
+    calls++;
+    if (calls === 1) return Response.json({ code: 200, status: tweets[1], thread: [] });
+    return Response.json({ code: 200, status: tweets[1], thread: tweets });
+  }, { threadRetryDelaysMs: [0, 0] });
+  expect((await emptyThenOk.discoverLinear(source)).posts.map(post => post.id)).toEqual(ids);
+  expect(calls).toBe(2);
+
+  calls = 0;
+  const serverErrThenOk = new XProvider("https://source.test", async () => {
+    calls++;
+    if (calls === 1) return new Response("bad gateway", { status: 502 });
+    if (calls === 2) return Response.json({ code: 503, status: null, thread: null });
+    return Response.json({ code: 200, status: tweets[1], thread: tweets });
+  }, { threadRetryDelaysMs: [0, 0, 0] });
+  expect((await serverErrThenOk.discoverLinear(source)).posts.map(post => post.id)).toEqual(ids);
+  expect(calls).toBe(3);
+
+  calls = 0;
+  const alwaysNull = new XProvider("https://source.test", async () => {
+    calls++;
+    return Response.json({ code: 200, status: tweets[1], thread: null });
+  }, { threadRetryDelaysMs: [0, 0] });
+  await expect(alwaysNull.discoverLinear(source)).rejects.toThrow(/no thread array/);
+  expect(calls).toBe(3);
+
+  calls = 0;
+  const alwaysEmpty = new XProvider("https://source.test", async () => {
+    calls++;
+    return Response.json({ code: 200, status: tweets[1], thread: [] });
+  }, { threadRetryDelaysMs: [0, 0] });
+  await expect(alwaysEmpty.discoverLinear(source)).rejects.toThrow(/empty thread/);
+  expect(calls).toBe(3);
+
+  calls = 0;
+  const always503 = new XProvider("https://source.test", async () => {
+    calls++;
+    return new Response("unavailable", { status: 503 });
+  }, { threadRetryDelaysMs: [0, 0] });
+  await expect(always503.discoverLinear(source)).rejects.toThrow(/HTTP 503/);
+  expect(calls).toBe(3);
+
+  const controller = new AbortController();
+  let abortedCalls = 0;
+  const aborting = new XProvider("https://source.test", async () => {
+    abortedCalls++;
+    setTimeout(() => controller.abort(new Error("user cancelled")), 10);
+    return Response.json({ code: 200, status: tweets[1], thread: null });
+  }, { threadRetryDelaysMs: [5_000] });
+  await expect(aborting.discoverLinear(source, controller.signal)).rejects.toThrow(/user cancelled/);
+  expect(abortedCalls).toBe(1);
+});
+
+test("x.com thread discovery stops at other-author ancestors and preserves the seed's contiguous author chain", async () => {
+  const otherRoot = { id: "99999999999999999001", author: { id: "other-1", screen_name: "other" }, text: "Prompt from another author" };
+  const singleReply = {
+    id: ids[0]!, author: { id: "author-1", screen_name: "mathmaker" }, text: "Single reply",
+    replying_to: { status: otherRoot.id, screen_name: "other" },
+  };
+  const replyChain = [
+    otherRoot,
+    { ...tweets[0]!, replying_to: { status: otherRoot.id, screen_name: "other" } },
+    tweets[1]!,
+    tweets[2]!,
+  ];
+
+  // Single reply to another author resolves to [seed].
+  const singleResolver = new SocialResolver({
+    x: new XProvider("https://source.test", async () => Response.json({ code: 200, status: singleReply, thread: [otherRoot, singleReply] })),
+  });
+  const singleSelected = await singleResolver.resolveComposition([`https://x.com/mathmaker/status/${ids[0]}`], [], { threadExpansion: "on" });
+  expect(singleSelected.posts.map(post => post.id)).toEqual([ids[0]!]);
+  expect(composePlan(singleSelected.posts, singleSelected.policy).block.title).toBe("Post by @mathmaker");
+
+  // Multi-post same-author thread replying to another author extracts the author's 3-post chain.
+  const threadResolver = new SocialResolver({
+    x: new XProvider("https://source.test", async () => Response.json({ code: 200, status: replyChain[2], thread: replyChain })),
+  });
+  const threadSelected = await threadResolver.resolveComposition([`https://x.com/mathmaker/status/${ids[1]}`], [], { threadExpansion: "on" });
+  expect(threadSelected.posts.map(post => post.id)).toEqual([ids[0]!, ids[1]!, ids[2]!]);
+  expect(threadSelected.posts.map(post => post.selection?.origin)).toEqual(["expanded", "explicit", "expanded"]);
+  expect(composePlan(threadSelected.posts, threadSelected.policy).block.title).toBe("Thread by @mathmaker");
+
+  // Re-entering a conversation after another speaker stops at that speaker.
+  const intervening = [
+    tweets[0]!,
+    { id: "99999999999999999010", author: { id: "other-1", screen_name: "other" }, text: "Question", replying_to: { status: ids[0], screen_name: "mathmaker" } },
+    { ...tweets[1]!, replying_to: { status: "99999999999999999010", screen_name: "other" } },
+    tweets[2]!,
+  ];
+  const reenter = new XProvider("https://source.test", async () => Response.json({ code: 200, status: intervening[2], thread: intervening }));
+  expect((await reenter.discoverLinear(parseSource(`https://x.com/mathmaker/status/${ids[1]}`))).posts.map(post => post.id)).toEqual([ids[1]!, ids[2]!]);
+
+  // Reply to a deleted tweet by another author (or a tombstone earlier before another author) succeeds.
+  const otherTombstone = { type: "tombstone", reason: "deleted", id: otherRoot.id };
+  const replyToOtherDeleted = new XProvider("https://source.test", async () => Response.json({ code: 200, status: singleReply, thread: [otherTombstone, singleReply] }));
+  expect((await replyToOtherDeleted.discoverLinear(parseSource(`https://x.com/mathmaker/status/${ids[0]}`))).posts.map(post => post.id)).toEqual([ids[0]!]);
+
+  const earlierTombstone = new XProvider("https://source.test", async () => Response.json({ code: 200, status: singleReply, thread: [otherTombstone, otherRoot, singleReply] }));
+  expect((await earlierTombstone.discoverLinear(parseSource(`https://x.com/mathmaker/status/${ids[0]}`))).posts.map(post => post.id)).toEqual([ids[0]!]);
+
+  // A short author reply at depth > 32 of another speaker's conversation still succeeds.
+  const deepOther = Array.from({ length: MAX_EXPANDED_SOURCE_POSTS + 2 }, (_, index) => ({
+    id: String(7000000000000000000n + BigInt(index)),
+    author: { id: "other-1", screen_name: "other" },
+    text: `Other ${index}`,
+    ...(index ? { replying_to: { status: String(7000000000000000000n + BigInt(index - 1)), screen_name: "other" } } : {}),
+  }));
+  const deepSeed = {
+    id: ids[0]!, author: { id: "author-1", screen_name: "mathmaker" }, text: "Deep reply",
+    replying_to: { status: deepOther.at(-1)!.id, screen_name: "other" },
+  };
+  const deepProvider = new XProvider("https://source.test", async () => Response.json({ code: 200, status: deepSeed, thread: [...deepOther, deepSeed] }));
+  expect((await deepProvider.discoverLinear(parseSource(`https://x.com/mathmaker/status/${ids[0]}`))).posts.map(post => post.id)).toEqual([ids[0]!]);
+});
+
+test("x.com thread discovery still rejects same-author tombstones, unknown tombstones, skipped same-author parents, and downward tombstones", async () => {
+  const source = parseSource(`https://x.com/mathmaker/status/${ids[1]}`);
+  const sameAuthorTombstone = { type: "tombstone", reason: "deleted", id: ids[0] };
+  await expect(new XProvider("https://source.test", async () => Response.json({
+    code: 200, status: tweets[1], thread: [sameAuthorTombstone, tweets[1]],
+  })).discoverLinear(source)).rejects.toThrow(/contains a deleted post/);
+
+  const unknownParentReply = { ...tweets[1]!, replying_to: { status: ids[0] } };
+  await expect(new XProvider("https://source.test", async () => Response.json({
+    code: 200, status: unknownParentReply, thread: [sameAuthorTombstone, unknownParentReply],
+  })).discoverLinear(source)).rejects.toThrow(/contains a deleted post/);
+
+  const otherRoot = { id: "99999999999999999001", author: { id: "other-1", screen_name: "other" }, text: "Other" };
+  await expect(new XProvider("https://source.test", async () => Response.json({
+    code: 200, status: tweets[1], thread: [otherRoot, tweets[1]],
+  })).discoverLinear(source)).rejects.toThrow(/unobserved same-author parent/);
+
+  await expect(new XProvider("https://source.test", async () => Response.json({
+    code: 200, status: tweets[1], thread: [tweets[0], tweets[1], { type: "tombstone", reason: "deleted", id: ids[2] }],
+  })).discoverLinear(source)).rejects.toThrow(/contains a deleted post/);
+});

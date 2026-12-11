@@ -148,96 +148,196 @@ function tombstoneReason(value: Json): string {
   return reason && ["deleted", "private", "suspended", "blocked", "unavailable"].includes(reason) ? reason : "unavailable";
 }
 
+function tweetId(tweet: Json): string | undefined {
+  return string(tweet.id) ?? string(tweet.id_str);
+}
+
+function tweetParent(tweet: Json): { id?: string; handle?: string } {
+  const reply = object(tweet.replying_to);
+  const id = string(reply?.status) ?? string(tweet.replying_to_status)
+    ?? string(tweet.in_reply_to_status_id_str) ?? string(tweet.in_reply_to_status_id);
+  const handle = string(reply?.screen_name) ?? string(tweet.replying_to) ?? string(tweet.in_reply_to_screen_name);
+  return { ...(id ? { id } : {}), ...(handle ? { handle } : {}) };
+}
+
+function wait(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(signal.reason ?? new Error("The operation was aborted"));
+  if (ms <= 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => { clearTimeout(timer); reject(signal?.reason ?? new Error("The operation was aborted")); };
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+const DEFAULT_THREAD_RETRY_DELAYS_MS = [150, 250, 400, 600, 900];
+
 export class XProvider implements SocialProvider {
   private readonly cache = new Map<string, { tweet: Json; expiresAt: number }>();
-  constructor(private readonly apiBase = "https://api.fxtwitter.com", private readonly fetcher: Fetcher = fetch) {}
+  private readonly threadRetryDelaysMs: number[];
+  constructor(
+    private readonly apiBase = "https://api.fxtwitter.com",
+    private readonly fetcher: Fetcher = fetch,
+    options: { threadRetryDelaysMs?: number[] } = {},
+  ) {
+    this.threadRetryDelaysMs = options.threadRetryDelaysMs ?? DEFAULT_THREAD_RETRY_DELAYS_MS;
+  }
 
   clearCache(): void { this.cache.clear(); }
+
+  private async fetchThreadPayload(
+    source: Extract<ParsedSource, { provider: "x" }>,
+    bounded: AbortSignal,
+  ): Promise<{ payload: Json; status: Json; chain: unknown[] }> {
+    for (let attempt = 0; ; attempt++) {
+      const canRetry = attempt < this.threadRetryDelaysMs.length;
+      let response: Response;
+      try {
+        response = await this.fetcher(`${this.apiBase}/2/thread/${source.id}`, {
+          headers: { accept: "application/json", "user-agent": "arena-block/0.1" },
+          signal: bounded, redirect: "error", credentials: "omit",
+        });
+      } catch {
+        abort(bounded);
+        throw new SourceReadError("x.com thread discovery could not reach the public source");
+      }
+      abort(bounded);
+      if (response.redirected) throw new SourceReadError("x.com thread read unexpectedly redirected");
+      if (response.status === 429) throw new SourceReadError("x.com thread discovery is rate limited (HTTP 429); retry later", 429);
+      if (response.status === 401 || response.status === 403) throw new SourceReadError(`x.com thread discovery was denied by the public source (HTTP ${response.status}); the thread may require access`, response.status);
+      if (response.status === 404 || response.status === 410) throw new SourceReadError(`x.com thread source is unavailable (HTTP ${response.status}); it may have been removed`, response.status);
+      if (response.status >= 500 && response.status <= 599 && canRetry) {
+        await wait(this.threadRetryDelaysMs[attempt]!, bounded);
+        continue;
+      }
+      if (!response.ok) throw new SourceReadError(`x.com thread discovery failed (HTTP ${response.status})`, response.status);
+      const text = await response.text(); abort(bounded);
+      if (text.length > 8 * 1024 * 1024) throw new SourceReadError("x.com thread response exceeds the bounded read limit");
+      let payload: Json | undefined;
+      try { payload = object(JSON.parse(text)); }
+      catch { throw new SourceReadError("x.com thread discovery returned invalid JSON"); }
+      const code = number(payload?.code);
+      if (code === 429) throw new SourceReadError("x.com thread discovery is rate limited (source status 429); retry later", code);
+      const status = object(payload?.status);
+      if (status?.type === "tombstone") throw new SourceReadError(`x.com requested post is ${tombstoneReason(status)}`);
+      if (code === 401 || code === 403) throw new SourceReadError(`x.com thread discovery was denied by the public source (source status ${code}); the thread may require access`, code);
+      if (code === 404 || code === 410) throw new SourceReadError(`x.com thread source is unavailable (source status ${code}); it may have been removed`, code);
+      if (code !== undefined && code >= 500 && code <= 599 && canRetry) {
+        await wait(this.threadRetryDelaysMs[attempt]!, bounded);
+        continue;
+      }
+      if (code !== 200) throw new SourceReadError(`x.com thread discovery returned source status ${code ?? "missing"}`, code);
+      if (!status) throw new SourceReadError("x.com thread discovery returned no requested post");
+      const statusId = tweetId(status);
+      if (statusId !== source.id) throw new SourceReadError(`x.com thread discovery returned a different source post (requested ${source.id}, received ${statusId ?? "none"})`);
+      const chain = payload?.thread;
+      // FxTwitter's /2/thread endpoint intermittently returns HTTP 200 with a valid
+      // status and thread: null (or []) when an upstream worker misses thread replies.
+      if ((!Array.isArray(chain) || !chain.length) && canRetry) {
+        await wait(this.threadRetryDelaysMs[attempt]!, bounded);
+        continue;
+      }
+      if (!Array.isArray(chain)) throw new SourceReadError("x.com thread discovery returned no thread array");
+      if (!chain.length) throw new SourceReadError("x.com thread discovery returned an empty thread");
+      return { payload: payload!, status, chain };
+    }
+  }
 
   /** Import a provider-observed same-author linear chain from any member. */
   async discoverLinear(source: ParsedSource, signal?: AbortSignal,
                        policy: Partial<SourceResolutionPolicy> = {}): Promise<{ posts: ResolvedPost[]; seedId: string }> {
     if (source.provider !== "x") throw new Error("x.com thread import needs an x.com post");
     const bounded = signal ? AbortSignal.any([signal, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000);
-    let response: Response;
-    try {
-      response = await this.fetcher(`${this.apiBase}/2/thread/${source.id}`, {
-        headers: { accept: "application/json", "user-agent": "arena-block/0.1" },
-        signal: bounded, redirect: "error", credentials: "omit",
-      });
-    } catch {
-      abort(bounded);
-      throw new SourceReadError("x.com thread discovery could not reach the public source");
-    }
-    abort(bounded);
-    if (response.redirected) throw new SourceReadError("x.com thread read unexpectedly redirected");
-    if (response.status === 429) throw new SourceReadError("x.com thread discovery is rate limited (HTTP 429); retry later", 429);
-    if (response.status === 401 || response.status === 403) throw new SourceReadError(`x.com thread discovery was denied by the public source (HTTP ${response.status}); the thread may require access`, response.status);
-    if (response.status === 404 || response.status === 410) throw new SourceReadError(`x.com thread source is unavailable (HTTP ${response.status}); it may have been removed`, response.status);
-    if (!response.ok) throw new SourceReadError(`x.com thread discovery failed (HTTP ${response.status})`, response.status);
-    const text = await response.text(); abort(bounded);
-    if (text.length > 8 * 1024 * 1024) throw new SourceReadError("x.com thread response exceeds the bounded read limit");
-    let payload: Json | undefined;
-    try { payload = object(JSON.parse(text)); }
-    catch { throw new SourceReadError("x.com thread discovery returned invalid JSON"); }
-    const code = number(payload?.code);
-    if (code === 429) throw new SourceReadError("x.com thread discovery is rate limited (source status 429); retry later", code);
-    const status = object(payload?.status);
-    if (status?.type === "tombstone") throw new SourceReadError(`x.com requested post is ${tombstoneReason(status)}`);
-    if (code === 401 || code === 403) throw new SourceReadError(`x.com thread discovery was denied by the public source (source status ${code}); the thread may require access`, code);
-    if (code === 404 || code === 410) throw new SourceReadError(`x.com thread source is unavailable (source status ${code}); it may have been removed`, code);
-    if (code !== 200) throw new SourceReadError(`x.com thread discovery returned source status ${code ?? "missing"}`, code);
-    if (!status) throw new SourceReadError("x.com thread discovery returned no requested post");
-    if (string(status.id) !== source.id) throw new SourceReadError(`x.com thread discovery returned a different source post (requested ${source.id}, received ${string(status.id) ?? "none"})`);
-    const chain = payload?.thread;
-    if (!Array.isArray(chain)) throw new SourceReadError("x.com thread discovery returned no thread array");
-    if (!chain.length) throw new SourceReadError("x.com thread discovery returned an empty thread");
-    const cursor = object(payload?.cursor);
-    if (payload?.truncated === true || payload?.has_more === true || string(cursor?.bottom) || string(cursor?.next))
+    const { payload, status, chain } = await this.fetchThreadPayload(source, bounded);
+    const cursor = object(payload.cursor);
+    if (payload.truncated === true || payload.has_more === true || string(cursor?.bottom) || string(cursor?.next))
       throw new SourceReadError("x.com thread discovery returned a paginated or truncated thread; a complete import is unavailable");
     const tweets = chain.map(object);
     if (tweets.some(tweet => !tweet)) throw new SourceReadError("x.com thread contains an unreadable post; add posts explicitly");
-    const tombstone = tweets.find(tweet => tweet?.type === "tombstone");
-    if (tombstone) throw new SourceReadError(`x.com thread contains a ${tombstoneReason(tombstone)} post (${string(tombstone.id) ?? "unknown id"}); complete import is unavailable`);
-    if (chain.length > MAX_EXPANDED_SOURCE_POSTS)
-      throw new SourceReadError(`x.com thread has ${chain.length} posts, above the ${MAX_EXPANDED_SOURCE_POSTS}-post import limit`);
-    const firstAuthor = object(tweets[0]!.author);
-    const authorID = string(firstAuthor?.id);
-    const authorHandle = string(firstAuthor?.screen_name)?.toLowerCase();
+    const seedMatches = tweets.flatMap((tweet, index) => tweetId(tweet!) === source.id ? [index] : []);
+    if (seedMatches.length > 1) throw new SourceReadError("x.com thread identity or order is inconsistent; select posts explicitly");
+    if (!seedMatches.length) {
+      if (chain.length > MAX_EXPANDED_SOURCE_POSTS)
+        throw new SourceReadError(`x.com thread has ${chain.length} posts, above the ${MAX_EXPANDED_SOURCE_POSTS}-post import limit`);
+      const tombstone = tweets.find(tweet => tweet?.type === "tombstone");
+      if (tombstone) throw new SourceReadError(`x.com thread contains a ${tombstoneReason(tombstone)} post (${tweetId(tombstone) ?? "unknown id"}); complete import is unavailable`);
+      throw new SourceReadError("The requested x.com post is missing from its thread");
+    }
+    const seedIndex = seedMatches[0]!;
+    const seed = tweets[seedIndex]!;
+    if (seed.type === "tombstone") {
+      throw new SourceReadError(`x.com thread contains a ${tombstoneReason(seed)} post (${source.id}); complete import is unavailable`);
+    }
+    const seedAuthor = object(seed.author);
+    const authorID = string(seedAuthor?.id);
+    const authorHandle = string(seedAuthor?.screen_name)?.toLowerCase();
     if (!authorID && !authorHandle) throw new SourceReadError("x.com thread author identity is missing");
-    const seen = new Set<string>();
-    for (const [index, tweet] of tweets.entries()) {
-      const id = string(tweet!.id) ?? string(tweet!.id_str);
-      const author = object(tweet!.author);
-      const sameAuthor = authorID && string(author?.id) ? string(author?.id) === authorID
+    const statusAuthor = object(status.author);
+    const statusAuthorId = string(statusAuthor?.id);
+    if (statusAuthorId && authorID && statusAuthorId !== authorID)
+      throw new SourceReadError("x.com thread discovery returned a source author mismatch");
+    const isSameAuthor = (tweet: Json): boolean => {
+      const author = object(tweet.author);
+      return authorID && string(author?.id)
+        ? string(author?.id) === authorID
         : string(author?.screen_name)?.toLowerCase() === authorHandle;
-      const parent = object(tweet!.replying_to);
-      const parentID = string(parent?.status) ?? string(tweet!.replying_to_status);
+    };
+    // Other speakers in the ancestor chain form a boundary, matching Bluesky/Threads/Substack/Forum Magnum.
+    let start = seedIndex;
+    while (start > 0) {
+      const current = tweets[start]!;
+      const previous = tweets[start - 1]!;
+      const parent = tweetParent(current);
+      const parentHandle = parent.handle?.toLowerCase();
+      if (previous.type === "tombstone") {
+        if (parentHandle && authorHandle && parentHandle !== authorHandle) break;
+        throw new SourceReadError(`x.com thread contains a ${tombstoneReason(previous)} post (${tweetId(previous) ?? "unknown id"}); complete import is unavailable`);
+      }
+      if (!isSameAuthor(previous)) {
+        const prevID = tweetId(previous);
+        if (parent.id && ((prevID && parent.id === prevID) || (parentHandle && authorHandle && parentHandle !== authorHandle))) break;
+        if (!parent.id) throw new SourceReadError("x.com thread branches or skips a reply; select the desired posts explicitly");
+        throw new SourceReadError("x.com thread begins after an unobserved same-author parent; add posts explicitly");
+      }
+      const prevID = tweetId(previous);
+      if (!prevID || !/^\d+$/.test(prevID)) {
+        throw new SourceReadError("x.com thread identity or order is inconsistent; select posts explicitly");
+      }
+      if (parent.id !== prevID) {
+        throw new SourceReadError("x.com thread branches or skips a reply; select the desired posts explicitly");
+      }
+      start--;
+    }
+    const segment = tweets.slice(start).map(tweet => tweet!);
+    if (segment.length > MAX_EXPANDED_SOURCE_POSTS)
+      throw new SourceReadError(`x.com thread has ${segment.length} posts, above the ${MAX_EXPANDED_SOURCE_POSTS}-post import limit`);
+    const seen = new Set<string>();
+    for (const [index, tweet] of segment.entries()) {
+      if (tweet.type === "tombstone") {
+        throw new SourceReadError(`x.com thread contains a ${tombstoneReason(tweet)} post (${tweetId(tweet) ?? "unknown id"}); complete import is unavailable`);
+      }
+      const id = tweetId(tweet);
+      const author = object(tweet.author);
+      const parent = tweetParent(tweet);
       if (!id || !/^\d+$/.test(id) || seen.has(id) || !string(author?.screen_name)) {
         throw new SourceReadError("x.com thread identity or order is inconsistent; select posts explicitly");
       }
-      if (!sameAuthor) throw new SourceReadError(`x.com thread contains a post by another author (${id}); select the desired branch explicitly`);
+      if (!isSameAuthor(tweet)) throw new SourceReadError(`x.com thread contains a post by another author (${id}); select the desired branch explicitly`);
       seen.add(id);
-      if (index > 0 && parentID !== (string(tweets[index - 1]!.id) ?? string(tweets[index - 1]!.id_str))) {
+      if (index > 0 && parent.id !== tweetId(segment[index - 1]!)) {
         throw new SourceReadError("x.com thread branches or skips a reply; select the desired posts explicitly");
       }
-      if (index === 0 && parentID && (string(parent?.screen_name)?.toLowerCase() === authorHandle || !parent?.screen_name)) {
+      if (index === 0 && start === 0 && parent.id && (parent.handle?.toLowerCase() === authorHandle || !parent.handle)) {
         throw new SourceReadError("x.com thread begins after an unobserved same-author parent; add posts explicitly");
       }
     }
-    if (!seen.has(source.id)) throw new SourceReadError("The requested x.com post is missing from its thread");
-    const member = tweets.find(tweet => (string(tweet?.id) ?? string(tweet?.id_str)) === source.id)!;
-    const memberAuthor = object(member.author), statusAuthor = object(status.author);
-    const memberAuthorId = string(memberAuthor?.id), statusAuthorId = string(statusAuthor?.id);
-    if (statusAuthorId && memberAuthorId && statusAuthorId !== memberAuthorId)
-      throw new SourceReadError("x.com thread discovery returned a source author mismatch");
-    for (const tweet of tweets) {
-      const id = string(tweet!.id) ?? string(tweet!.id_str)!;
+    for (const tweet of segment) {
+      const id = tweetId(tweet)!;
       if (this.cache.size >= 128) this.cache.delete(this.cache.keys().next().value!);
-      this.cache.set(id, { tweet: tweet!, expiresAt: Date.now() + 5 * 60_000 });
+      this.cache.set(id, { tweet, expiresAt: Date.now() + 5 * 60_000 });
     }
-    const posts = await Promise.all(tweets.map(tweet => this.resolve({ provider: "x", id: string(tweet!.id) ?? string(tweet!.id_str)!,
-      handle: string(object(tweet!.author)?.screen_name)!, canonicalUrl: `https://x.com/${string(object(tweet!.author)?.screen_name)!}/status/${string(tweet!.id) ?? string(tweet!.id_str)!}` }, bounded, policy)));
+    const posts = await Promise.all(segment.map(tweet => this.resolve({ provider: "x", id: tweetId(tweet)!,
+      handle: string(object(tweet.author)?.screen_name)!, canonicalUrl: `https://x.com/${string(object(tweet.author)?.screen_name)!}/status/${tweetId(tweet)!}` }, bounded, policy)));
     return { posts, seedId: source.id };
   }
 
