@@ -41,7 +41,7 @@ export class SaveGateway {
   private stopping = false;
   private readonly completions = new EventTarget();
   constructor(private readonly client: ArenaClient, private readonly publisher: ArenaPublisher, private readonly store: ArenaBlockStore,
-    private readonly credential: { profile: string; expectedAccountId?: number }, private readonly remotePolicy?: RemoteProvenancePolicy, private readonly timeoutMs = 300_000) {}
+    private readonly credential: { profile: string; expectedAccountId?: number }, private readonly remotePolicy?: RemoteProvenancePolicy, private readonly timeoutMs = 600_000) {}
 
   status(id: string): SaveStatus {
     z.uuid().parse(id);

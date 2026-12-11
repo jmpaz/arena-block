@@ -367,7 +367,7 @@ export class ArenaBlockClient {
       if (tryStream) {
         tryStream = false;
         const controller = new AbortController();
-        const bounded = deadline(Math.min(360_000, stopAt - Date.now()), signal ? AbortSignal.any([signal, controller.signal]) : controller.signal);
+        const bounded = deadline(Math.min(600_000, stopAt - Date.now()), signal ? AbortSignal.any([signal, controller.signal]) : controller.signal);
         try {
           const observed = await this.streamCliSave(id, bounded, report);
           if (observed) { status = observed; continue; }

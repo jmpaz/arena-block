@@ -92,18 +92,19 @@ describe("video normalization", () => {
     const argv = mosaicArguments(mosaic, "/s/mosaic.mp4");
     expect(argv.slice(argv.indexOf("-stream_loop"), argv.indexOf("-filter_complex"))).toEqual([
       "-stream_loop", "-1", "-i", "/s/1.1.mp4",
-      "-loop", "1", "-framerate", "30", "-i", "/s/1.2",
-      "-loop", "1", "-framerate", "30", "-i", "/s/1.3",
+      "-i", "/s/1.2",
+      "-i", "/s/1.3",
     ]);
     expect(argv[argv.indexOf("-filter_complex") + 1]).toBe([
-      "color=c=black:s=1920x968:r=30[b0]",
+      "color=c=black:s=1920x968:r=30:d=1,trim=end_frame=1[s0]",
+      "[1:v]trim=end_frame=1,scale=646:484:force_original_aspect_ratio=increase,crop=646:484,setsar=1[t1]",
+      "[2:v]trim=end_frame=1,scale=646:484:force_original_aspect_ratio=increase,crop=646:484,setsar=1[t2]",
+      "[s0][t1]overlay=1274:0[s1]",
+      "[s1][t2]overlay=1274:484[s2]",
+      "[s2]loop=loop=-1:size=1:start=0,setpts=N/(30*TB)[b0]",
       "[0:v]scale=1274:968:force_original_aspect_ratio=increase,crop=1274:968,setsar=1[t0]",
-      "[1:v]scale=646:484:force_original_aspect_ratio=increase,crop=646:484,setsar=1[t1]",
-      "[2:v]scale=646:484:force_original_aspect_ratio=increase,crop=646:484,setsar=1[t2]",
       "[b0][t0]overlay=0:0[b1]",
-      "[b1][t1]overlay=1274:0[b2]",
-      "[b2][t2]overlay=1274:484[b3]",
-      "[b3]format=yuv420p[out]",
+      "[b1]format=yuv420p[out]",
     ].join(";"));
     expect(argv.slice(argv.indexOf("-map"), argv.indexOf("-map") + 4)).toEqual(["-map", "[out]", "-map", "0:a:0"]);
     expect(argv[argv.indexOf("-t") + 1]).toBe("35.333");

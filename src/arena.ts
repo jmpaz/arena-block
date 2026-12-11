@@ -661,7 +661,7 @@ export class ArenaPublisher {
   }
 
   private async awaitAvailable(blockId: number, signal?: AbortSignal): Promise<Json> {
-    const deadline = Date.now() + (this.config.verifyTimeoutMs ?? 120_000);
+    const deadline = Date.now() + (this.config.verifyTimeoutMs ?? 180_000);
     let delay = 200;
     const backoff = async () => {
       await wait(Math.min(this.config.pollIntervalMs ?? delay, Math.max(0, deadline - Date.now())), signal);

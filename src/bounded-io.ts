@@ -29,7 +29,7 @@ export async function boundedJson(message: { body: ReadableStream<Uint8Array> | 
 }
 
 export function deadline(milliseconds: number, parent?: AbortSignal): AbortSignal {
-  if (!Number.isSafeInteger(milliseconds) || milliseconds <= 0 || milliseconds > 360_000) throw new Error("Invalid finite deadline");
+  if (!Number.isSafeInteger(milliseconds) || milliseconds <= 0 || milliseconds > 900_000) throw new Error("Invalid finite deadline");
   const timeout = AbortSignal.timeout(milliseconds);
   return parent ? AbortSignal.any([parent, timeout]) : timeout;
 }

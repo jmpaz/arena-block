@@ -413,21 +413,36 @@ export { videoBitrate } from "../packages/core/render-recipe.ts";
 export function mosaicArguments(mosaic: Mosaic, output: string): string[] {
   const inputs = mosaic.tiles.flatMap((tile) => tile.kind === "video"
     ? ["-stream_loop", "-1", "-i", tile.path]
-    : ["-loop", "1", "-framerate", String(mosaic.fps), "-i", tile.path]);
-  const scaled = mosaic.tiles.map(({ rect }, index) =>
-    `[${index}:v]scale=${rect.width}:${rect.height}:force_original_aspect_ratio=increase,crop=${rect.width}:${rect.height},setsar=1[t${index}]`);
-  const overlays = mosaic.tiles.map(({ rect }, index) => `[b${index}][t${index}]overlay=${rect.x}:${rect.y}[b${index + 1}]`);
+    : ["-i", tile.path]);
+  const images = mosaic.tiles.flatMap((tile, index) => tile.kind === "image" ? [{ tile, index }] : []);
+  const videos = mosaic.tiles.flatMap((tile, index) => tile.kind === "video" ? [{ tile, index }] : []);
   const audio = mosaic.audio ?? [];
   const mixed = audio.length > 1
     ? [`${audio.map((index) => `[${index}:a]`).join("")}amix=inputs=${audio.length}:duration=longest[aout]`]
     : [];
-  const graph = [
-    `color=c=black:s=${mosaic.width}x${mosaic.height}:r=${mosaic.fps}[b0]`,
-    ...scaled,
-    ...overlays,
-    `[b${mosaic.tiles.length}]format=yuv420p[out]`,
-    ...mixed,
-  ].join(";");
+  const filters: string[] = [];
+  if (images.length) {
+    // Composite static image tiles once into a single background frame and loop it
+    // in memory instead of re-decoding and rescaling every image at video framerate.
+    filters.push(`color=c=black:s=${mosaic.width}x${mosaic.height}:r=${mosaic.fps}:d=1,trim=end_frame=1[s0]`);
+    for (const { tile: { rect }, index } of images) {
+      filters.push(`[${index}:v]trim=end_frame=1,scale=${rect.width}:${rect.height}:force_original_aspect_ratio=increase,crop=${rect.width}:${rect.height},setsar=1[t${index}]`);
+    }
+    images.forEach(({ tile: { rect }, index }, step) => {
+      filters.push(`[s${step}][t${index}]overlay=${rect.x}:${rect.y}[s${step + 1}]`);
+    });
+    filters.push(`[s${images.length}]loop=loop=-1:size=1:start=0,setpts=N/(${mosaic.fps}*TB)[b0]`);
+  } else {
+    filters.push(`color=c=black:s=${mosaic.width}x${mosaic.height}:r=${mosaic.fps}[b0]`);
+  }
+  for (const { tile: { rect }, index } of videos) {
+    filters.push(`[${index}:v]scale=${rect.width}:${rect.height}:force_original_aspect_ratio=increase,crop=${rect.width}:${rect.height},setsar=1[t${index}]`);
+  }
+  videos.forEach(({ tile: { rect }, index }, step) => {
+    filters.push(`[b${step}][t${index}]overlay=${rect.x}:${rect.y}[b${step + 1}]`);
+  });
+  filters.push(`[b${videos.length}]format=yuv420p[out]`, ...mixed);
+  const graph = filters.join(";");
   return [
     "-nostdin", "-loglevel", "error",
     ...inputs,

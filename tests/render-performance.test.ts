@@ -156,3 +156,51 @@ test("over-budget compliant single video transcodes to budget while in-budget H.
     expect(await streamHash(reused.path, "0")).toBe(await streamHash(budgeted.path, "0"));
   } finally { await rm(directory, { recursive: true, force: true }); }
 }, 60_000);
+
+test("mixed video-and-image mosaics composite static stills once without losing visual fidelity or audio sync", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "arena-mixed-mosaic-"));
+  try {
+    const clip = join(directory, "clip.mp4"), stillA = join(directory, "still-a.jpg"), stillB = join(directory, "still-b.jpg");
+    await run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30000/1001",
+      "-f", "lavfi", "-i", "sine=frequency=440", "-t", "2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", clip]);
+    await run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=640x360", "-frames:v", "1", stillA]);
+    await run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=640x360", "-frames:v", "1", stillB]);
+    const plan = composePlan([{
+      ...post,
+      media: [
+        { kind: "video", ref: "1.1", width: 640, height: 360, url: Bun.pathToFileURL(clip).href, alt: "" },
+        { kind: "image", ref: "1.2", width: 640, height: 360, url: Bun.pathToFileURL(stillA).href, alt: "" },
+        { kind: "image", ref: "1.3", width: 640, height: 360, url: Bun.pathToFileURL(stillB).href, alt: "" },
+      ],
+    }], { media: "all" });
+    const rendered = (await renderPlan(plan, directory))!;
+    const result = await probe(rendered.path);
+    const clipProbe = await probe(clip);
+    const recipe = captureRenderRecipe(plan, { "1.1": clipProbe })!;
+    expect([result.width, result.height]).toEqual([recipe.width, recipe.height]);
+    expect(result.duration).toBeCloseTo(clipProbe.duration, 1);
+    expect(result.audio).toBe(true);
+    // Compare against the reference per-frame -loop 1 graph to confirm pixel equivalence.
+    const reference = join(directory, "ref.mp4");
+    const rects = recipe.tiles.map(tile => tile.rect);
+    await run([
+      "ffmpeg", "-nostdin", "-loglevel", "error",
+      "-stream_loop", "-1", "-i", clip,
+      "-loop", "1", "-framerate", String(recipe.fps!), "-i", stillA,
+      "-loop", "1", "-framerate", String(recipe.fps!), "-i", stillB,
+      "-filter_complex", [
+        `color=c=black:s=${recipe.width}x${recipe.height}:r=${recipe.fps!}[b0]`,
+        ...rects.map((r, i) => `[${i}:v]scale=${r.width}:${r.height}:force_original_aspect_ratio=increase,crop=${r.width}:${r.height},setsar=1[t${i}]`),
+        ...rects.map((r, i) => `[b${i}][t${i}]overlay=${r.x}:${r.y}[b${i + 1}]`),
+        "[b3]format=yuv420p[out]",
+      ].join(";"),
+      "-map", "[out]", "-an", "-t", recipe.duration!.toFixed(3), "-r", String(recipe.fps!),
+      "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-y", reference,
+    ]);
+    const stats = join(directory, "ssim.txt");
+    await run(["ffmpeg", "-v", "error", "-i", reference, "-i", rendered.path, "-lavfi", `ssim=stats_file='${stats}'`, "-an", "-f", "null", "-"]);
+    const scores = [...(await Bun.file(stats).text()).matchAll(/All:([\d.]+)/g)].map(match => Number(match[1]));
+    expect(scores.length).toBeGreaterThanOrEqual(58);
+    expect(scores.reduce((sum, score) => sum + score, 0) / scores.length).toBeGreaterThan(0.99);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+}, 30_000);
