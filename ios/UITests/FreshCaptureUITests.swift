@@ -504,16 +504,17 @@ final class FreshCaptureUITests: XCTestCase {
         let app = launch()
         app.tabBars.buttons["History"].tap()
         shot("fresh-history", app)
-        let row = app.cells.containing(.staticText, identifier: "Saved").firstMatch
-        XCTAssertTrue(row.exists)
+        app.segmentedControls["history.filter"].buttons["Saved"].tap()
+        let row = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "history.capture.")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 3))
         row.swipeLeft()
         XCTAssertTrue(app.buttons["Delete"].waitForExistence(timeout: 3))
         app.buttons["Delete"].tap()
         app.buttons["history.undo-delete"].tap()
-        XCTAssertTrue(app.staticTexts["Saved"].exists)
+        XCTAssertTrue(row.waitForExistence(timeout: 3))
         app.tabBars.buttons["Settings"].tap()
         shot("fresh-settings", app)
-        XCTAssertTrue(app.staticTexts["Drafts"].exists)
+        XCTAssertTrue(app.staticTexts["Deleted captures"].exists)
     }
 
     func testLargeCaptureHistorySettingsAndAccessibilityAudit() throws {

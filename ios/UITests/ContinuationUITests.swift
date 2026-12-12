@@ -266,6 +266,24 @@ final class ContinuationUITests: XCTestCase {
         XCTAssertTrue(app.tabBars.buttons["History"].isHittable)
     }
 
+    func testHistoryFiltersPreserveSavedAndDraftRows() {
+        let app = launch("ready")
+        app.tabBars.buttons["History"].tap()
+        let picker = app.segmentedControls["history.filter"]
+        XCTAssertTrue(picker.waitForExistence(timeout: 5))
+        let all = historyIDs(app)
+        XCTAssertEqual(all.count, 2)
+        picker.buttons["Saved"].tap()
+        let saved = historyIDs(app)
+        XCTAssertEqual(saved.count, 1)
+        picker.buttons["Drafts"].tap()
+        let drafts = historyIDs(app)
+        XCTAssertEqual(drafts.count, 1)
+        XCTAssertEqual(saved.union(drafts), all)
+        picker.buttons["All"].tap()
+        XCTAssertEqual(historyIDs(app), all)
+    }
+
     func testNewFromEditorKeepsHistoryAndRemainsEmptyAfterRelaunch() {
         let app = launch("ready")
         app.tabBars.buttons["History"].tap()
