@@ -493,6 +493,7 @@ public final class CaptureSession {
     }
 
     var soundCloudMediaServiceAddress: String { defaults.string(forKey: "soundCloudMediaService") ?? "" }
+    var hasSoundCloudMediaService: Bool { !soundCloudMediaServiceAddress.isEmpty }
 
     func setSoundCloudMediaService(address: String, token: String) throws {
         let address = address.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -662,7 +663,10 @@ public final class CaptureSession {
         }
         if !keepingRoles { draft?.sourceRoles = nil }
         if startingEmpty { draft?.videoFrameThresholdSeconds = autoFrameThresholdSeconds }
-        if !preservingChoices, draft?.media == .selected { draft?.media = .auto }
+        if !preservingChoices {
+            if draft?.media == .selected { draft?.media = .auto }
+            draft?.soundcloudPlaylist = nil
+        }
         resolvedSources.invalidate(); expandedSources.invalidate(); renderedSources.removeAll(); renderedIdentity = nil
         quoteSourceIdentity = nil; expandedQuotes = false
         if let captured = draft?.redditCapturesJSON,
@@ -849,6 +853,14 @@ public final class CaptureSession {
         guard !busy, draft?.blockID == nil, [.editing, .preparing, .ready, .failed].contains(draft?.phase ?? .saved) else { return }
         draft?.media = media; draft?.selectedMedia = nil; draft?.videoFrames = nil; draft?.videoMotion = nil; draft?.audio = nil; draft?.phase = .editing
         persistOrReport(); resolve()
+    }
+
+    func setSoundCloudPlaylistMode(_ mode: CaptureSoundCloudPlaylistMode) {
+        guard !busy, draft?.blockID == nil, [.editing, .preparing, .ready, .failed].contains(draft?.phase ?? .saved) else { return }
+        draft?.soundcloudPlaylist = mode
+        draft?.media = mode == .list ? .none : .auto
+        draft?.selectedMedia = nil; draft?.phase = .editing
+        persistOrReport(); resolve(retainedSources: preview?.plan?["sources"])
     }
 
     var includedMediaRefs: [String] {

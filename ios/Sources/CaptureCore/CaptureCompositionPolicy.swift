@@ -2,6 +2,17 @@ import Foundation
 
 public enum CaptureVideoDefaults { public static let frameThresholdSeconds = 1500 }
 
+public enum CaptureSoundCloudPlaylistMode: String, Codable, CaseIterable, Hashable, Sendable {
+    case auto, mix, list
+    public var title: String {
+        switch self {
+        case .auto: "Cover"
+        case .mix: "Audio mix"
+        case .list: "Tracklist"
+        }
+    }
+}
+
 public enum CaptureMosaicLayout: String, Codable, CaseIterable, Hashable, Sendable {
     case balanced, sourceOrder = "source-order", compact
     public var title: String {
@@ -218,6 +229,7 @@ public extension CaptureDraft {
         if let parentStyle { policy["parentStyle"] = .string(parentStyle.rawValue) }
         if let quoteAuthorLink { policy["quoteAuthorLink"] = .string(quoteAuthorLink.rawValue) }
         if let threadExpansion { policy["threadExpansion"] = .string(threadExpansion.rawValue) }
+        if let soundcloudPlaylist { policy["soundcloudPlaylist"] = .string(soundcloudPlaylist.rawValue) }
         return .object(policy)
     }
 

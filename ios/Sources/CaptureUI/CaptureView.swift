@@ -353,11 +353,11 @@ public struct CaptureRootView: View {
                                     Link("Open PDF", destination: pdf).accessibilityIdentifier("capture.pdf-link")
                                 }
                             }
-                            if let plan = session.preview?.plan,
-                               plan["sources"]?.array.first?["provider"]?.string == "soundcloud" {
-                                SoundCloudSourceView(plan: plan).listRowSeparator(.hidden)
+                            let isSoundCloud = session.preview?.plan?["sources"]?.array.first?["provider"]?.string == "soundcloud"
+                            if let plan = session.preview?.plan, isSoundCloud {
+                                SoundCloudSourceView(plan: plan, session: session, locked: locked).listRowSeparator(.hidden)
                             }
-                            if session.preview?.media.isEmpty == false && singleImageChoice == nil {
+                            if !isSoundCloud && session.preview?.media.isEmpty == false && singleImageChoice == nil {
                                 CaptureMediaSelection(session: session, locked: locked)
                                     .listRowSeparator(.hidden)
                             }

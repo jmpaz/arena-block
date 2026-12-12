@@ -151,7 +151,7 @@ final class CapturePreparation {
             let soundCloudDownload: SoundCloudAudioDownload?
             let helper: SoundCloudAudioService?
             let sources: JSONValue
-            if asset["acquisition"]?.string == "soundcloud-mp3" {
+            if ["soundcloud-mp3", "soundcloud-playlist-mix"].contains(asset["acquisition"]?.string ?? "") {
                 guard let soundCloudService else {
                     throw CaptureError.message("Configure the SoundCloud media service in Settings before saving audio.")
                 }
@@ -173,9 +173,11 @@ final class CapturePreparation {
             if let helper, let soundCloudDownload {
                 guard staged.fileURL.pathExtension == "mp3" else { throw CaptureError.message("The SoundCloud download is not an MP3.") }
                 try await helper.verify(file: staged.fileURL, download: soundCloudDownload)
-                if case .number(let expected) = asset["durationSeconds"],
-                   abs(staged.duration - expected) > max(1, expected * 0.02) {
-                    throw CaptureError.message("The SoundCloud audio duration does not match the selected track.")
+                if case .number(let expected) = asset["durationSeconds"] {
+                    let tolerance = asset["acquisition"]?.string == "soundcloud-playlist-mix" ? max(1.5, expected * 0.02) : max(1, expected * 0.02)
+                    if abs(staged.duration - expected) > tolerance {
+                        throw CaptureError.message("The SoundCloud audio duration does not match the selected source.")
+                    }
                 }
             }
             media.append(staged)

@@ -37,14 +37,28 @@ public struct SoundCloudAudioService: Sendable {
     public func render(plan: JSONValue) async throws -> SoundCloudAudioDownload {
         guard plan["block"]?["kind"]?.string == "audio", let planHash = plan["hash"]?.string,
               plan["sources"]?.array.count == 1,
-              plan["sources"]?.array.first?["provider"]?.string == "soundcloud" else {
-            throw CaptureError.message("Choose a SoundCloud track for MP3 capture.")
+              let source = plan["sources"]?.array.first,
+              source["provider"]?.string == "soundcloud" else {
+            throw CaptureError.message("Choose a SoundCloud track or playlist mix for audio capture.")
         }
+        let isPlaylistMix = source["soundcloud"]?["kind"]?.string == "playlist"
+            || source["media"]?.array.contains(where: { $0["acquisition"]?.string == "soundcloud-playlist-mix" }) == true
+        let isPrivateShare = source["soundcloud"]?["privateShare"] == .bool(true)
         let version = try await request("v1/version")
-        guard version["planCapabilities"]?.array.contains(.string("soundcloud-mp3-v1")) == true else {
-            throw CaptureError.message("Update the media service to support SoundCloud MP3 capture.")
+        let capabilities = version["planCapabilities"]?.array ?? []
+        if isPlaylistMix {
+            guard capabilities.contains(.string("soundcloud-playlist-mix-v1")) else {
+                throw CaptureError.message("Update the media service to support SoundCloud playlist mixes.")
+            }
+        } else {
+            guard capabilities.contains(.string("soundcloud-mp3-v1")) else {
+                throw CaptureError.message("Update the media service to support SoundCloud MP3 capture.")
+            }
         }
-        let response = try await request("v1/render", body: plan)
+        if isPrivateShare, !capabilities.contains(.string("soundcloud-private-share-v1")) {
+            throw CaptureError.message("Update the media service to support private SoundCloud playlist share links.")
+        }
+        let response = try await request("v1/render", body: plan, timeout: isPlaylistMix ? 960 : 660)
         guard response["plan"]?["hash"]?.string == planHash,
               let media = response["media"], media["extension"]?.string == "mp3", media["mimeType"]?.string == "audio/mpeg",
               let address = media["url"]?.string, let url = URL(string: address), url.scheme == "https",
@@ -73,10 +87,10 @@ public struct SoundCloudAudioService: Sendable {
         }
     }
 
-    private func request(_ path: String, body: JSONValue? = nil) async throws -> JSONValue {
+    private func request(_ path: String, body: JSONValue? = nil, timeout: TimeInterval = 660) async throws -> JSONValue {
         let url = endpoint.appendingPathComponent(path)
         var request = URLRequest(url: url)
-        request.timeoutInterval = body == nil ? 30 : 660
+        request.timeoutInterval = body == nil ? 30 : timeout
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let body {

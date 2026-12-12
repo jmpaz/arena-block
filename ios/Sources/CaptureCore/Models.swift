@@ -169,6 +169,7 @@ public struct CaptureDraft: Codable, Identifiable, Sendable {
     public var quoteAuthorLink: CaptureQuoteAuthorLink?
     /// Nil decodes older drafts as the shared core's default automatic mode.
     public var threadExpansion: CaptureThreadExpansion?
+    public var soundcloudPlaylist: CaptureSoundCloudPlaylistMode?
     /// One role per visible input row. Missing entries from older drafts are primary.
     public var sourceRoles: [CaptureSourceRole]?
     /// Keeps explicit media choices attached to their original source while
@@ -216,14 +217,40 @@ public enum CaptureInput {
     /// Note identity is in its verified path. Remove sharing parameters before
     /// displaying intake, while leaving other providers' query/fragment IDs intact.
     public static func canonicalSourceURL(_ url: URL) -> URL {
-        guard url.scheme?.lowercased() == "https", ["substack.com", "www.substack.com"].contains(url.host?.lowercased() ?? ""),
-              url.user == nil, url.password == nil, url.port == nil,
-              var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              components.percentEncodedPath.range(of: #"^/(?:(@[A-Za-z0-9_]+|profile/[1-9][0-9]*(?:-[A-Za-z0-9_-]+)?)/)?note/c-[1-9][0-9]*/?$"#, options: .regularExpression) != nil else { return url }
-        components.scheme = "https"; components.host = "substack.com"
-        components.query = nil; components.fragment = nil
-        if components.path.hasSuffix("/") { components.path.removeLast() }
-        return components.url ?? url
+        guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil, url.port == nil,
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
+        let host = (url.host ?? "").lowercased().replacingOccurrences(of: #"^www\."#, with: "", options: .regularExpression)
+        if host == "substack.com",
+           components.percentEncodedPath.range(of: #"^/(?:(@[A-Za-z0-9_]+|profile/[1-9][0-9]*(?:-[A-Za-z0-9_-]+)?)/)?note/c-[1-9][0-9]*/?$"#, options: .regularExpression) != nil {
+            components.scheme = "https"; components.host = "substack.com"
+            components.query = nil; components.fragment = nil
+            if components.path.hasSuffix("/") { components.path.removeLast() }
+            return components.url ?? url
+        }
+        if ["soundcloud.com", "m.soundcloud.com"].contains(host) {
+            let parts = url.path.split(separator: "/").map(String.init)
+            let collectionRoutes: Set<String> = ["likes", "reposts", "tracks", "sets", "albums", "followers", "following"]
+            let secretToken = components.queryItems?.first(where: { $0.name == "secret_token" })?.value
+            let validSecret: (String) -> Bool = { $0.range(of: #"^s-[A-Za-z0-9_-]{4,128}$"#, options: .regularExpression) != nil }
+            let validSlug: (String) -> Bool = { $0 != "sets" && $0.range(of: #"^[\w:-]+$"#, options: .regularExpression) != nil }
+            if parts.count == 2, secretToken == nil,
+               !collectionRoutes.contains(parts[0].lowercased()), !collectionRoutes.contains(parts[1].lowercased()),
+               validSlug(parts[1]) {
+                return URL(string: "https://soundcloud.com/\(parts[0])/\(parts[1])") ?? url
+            }
+            if parts.count == 3, parts[1] == "sets", validSlug(parts[2]) {
+                if let secretToken {
+                    guard validSecret(secretToken) else { return url }
+                    return URL(string: "https://soundcloud.com/\(parts[0])/sets/\(parts[2])/\(secretToken)") ?? url
+                }
+                return URL(string: "https://soundcloud.com/\(parts[0])/sets/\(parts[2])") ?? url
+            }
+            if parts.count == 4, parts[1] == "sets", validSlug(parts[2]), validSecret(parts[3]),
+               secretToken == nil || secretToken == parts[3] {
+                return URL(string: "https://soundcloud.com/\(parts[0])/sets/\(parts[2])/\(parts[3])") ?? url
+            }
+        }
+        return url
     }
 
     public static func canonicalSourceText(_ text: String) -> String {
