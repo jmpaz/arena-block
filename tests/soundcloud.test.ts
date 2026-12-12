@@ -73,9 +73,14 @@ describe("SoundCloud source identity", () => {
     expect(parseSource("https://soundcloud.com/example-artist/sets/night-drives")).toEqual({
       provider: "soundcloud", kind: "playlist", id: "night-drives", canonicalUrl: playlistURL,
     });
+    expect(parseSource("https://soundcloud.com/example-artist/sets/night-drives/s-secret?si=tracking&utm_source=clipboard#top")).toEqual({
+      provider: "soundcloud", kind: "playlist", id: "night-drives",
+      canonicalUrl: "https://soundcloud.com/example-artist/sets/night-drives/s-secret", privateShare: true,
+    });
     for (const value of ["https://soundcloud.com/example-artist/likes", "https://soundcloud.com/example-artist/reposts",
       "https://soundcloud.com/example-artist/tracks", "https://soundcloud.com/example-artist/albums",
-      "https://soundcloud.com/likes", "https://soundcloud.com/example-artist/sets/night-drives/s-secret",
+      "https://soundcloud.com/likes", "https://soundcloud.com/example-artist/sets/night-drives/s-",
+      "https://soundcloud.com/example-artist/sets/night-drives/other",
       "https://soundcloud.com/example-artist/night-flight?secret_token=secret", "http://soundcloud.com/example-artist/night-flight",
       "https://user@soundcloud.com/example-artist/night-flight"]) expect(() => parseSource(value)).toThrow();
   });
