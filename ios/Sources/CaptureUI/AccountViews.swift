@@ -246,21 +246,19 @@ struct DraftsView: View {
             || draft.selection.channels.contains { $0.label.localizedStandardContains(query) }
     }
 
-    private var visible: [CaptureHistorySummary] { captures.filter(matches) }
-    private var visibleActive: [CaptureHistorySummary] { activeCaptures.filter(matches) }
-    private var visibleSaved: [CaptureHistorySummary] { visible.filter { !$0.isDraftCapture && !$0.isCanceled } }
-    private var visibleDrafts: [CaptureHistorySummary] { visible.filter { $0.isDraftCapture } }
-    private var visibleCanceled: [CaptureHistorySummary] { visible.filter { $0.isCanceled } }
-
-    private var filteredEmpty: Bool {
-        switch filter {
+    var body: some View {
+        // Evaluate each search predicate once per row for this render.
+        let visible = query.isEmpty ? captures : captures.filter(matches)
+        let visibleActive = query.isEmpty ? activeCaptures : activeCaptures.filter(matches)
+        let visibleSaved = filter == .drafts ? [] : visible.filter { !$0.isDraftCapture && !$0.isCanceled }
+        let visibleDrafts = filter == .saved ? [] : visible.filter { $0.isDraftCapture }
+        let visibleCanceled = filter == .all ? visible.filter { $0.isCanceled } : []
+        let filteredEmpty = switch filter {
         case .all: visible.isEmpty && visibleActive.isEmpty
         case .saved: visibleSaved.isEmpty
         case .drafts: visibleDrafts.isEmpty && visibleActive.isEmpty
         }
-    }
 
-    var body: some View {
         List {
             if let problem {
                 ContentUnavailableView("History couldn’t load", systemImage: "exclamationmark.triangle", description: Text(problem))
