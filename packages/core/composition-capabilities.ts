@@ -7,7 +7,8 @@ type CompositionInput = { policy?: Partial<CompositionPolicy> };
 export function requiredCompositionCapabilities(input: CompositionInput): string[] {
   return ["video-representation-v2", ...(input.policy?.quoteAuthorLink === undefined ? [] : ["quote-author-links-v1"]),
     ...(input.policy?.mosaicLayout === undefined ? [] : ["mosaic-layout-v1"]),
-    ...(input.policy?.parentDepth !== undefined || input.policy?.parentStyle !== undefined ? ["comment-parent-context-v1"] : [])];
+    ...(input.policy?.parentDepth !== undefined || input.policy?.parentStyle !== undefined ? ["comment-parent-context-v1"] : []),
+    ...(input.policy?.soundcloudPlaylist === "mix" || input.policy?.soundcloudMixGapSeconds !== undefined ? ["soundcloud-playlist-mix-v1"] : [])];
 }
 
 export function requireRetainedCompositionPolicy(input: CompositionInput, plan: BlockPlan): void {
@@ -22,7 +23,11 @@ export function requireRetainedCompositionPolicy(input: CompositionInput, plan: 
   const parentRequested = input.policy?.parentDepth !== undefined || input.policy?.parentStyle !== undefined;
   if (parentRequested && (plan.policy.parentDepth !== input.policy?.parentDepth || plan.policy.parentStyle !== input.policy?.parentStyle))
     throw new Error("The helper did not retain parent context options. Update the helper and receiver, then try again. No save was submitted.");
-  if (requested === undefined && !parentRequested && !videoRequested && !layoutRequested) return;
+  const playlistRequested = input.policy?.soundcloudPlaylist !== undefined || input.policy?.soundcloudMixGapSeconds !== undefined;
+  if (playlistRequested && (plan.policy.soundcloudPlaylist !== input.policy?.soundcloudPlaylist
+    || plan.policy.soundcloudMixGapSeconds !== input.policy?.soundcloudMixGapSeconds))
+    throw new Error("The helper did not retain the SoundCloud playlist mode. Update the helper and receiver. No save was submitted.");
+  if (requested === undefined && !parentRequested && !videoRequested && !layoutRequested && !playlistRequested) return;
   const { hash, ...content } = plan;
   if (plan.policy.quoteAuthorLink !== requested || planHash(content) !== hash) {
     throw new Error("The helper did not retain the quoted-author style. Update the helper and receiver, then try again. No save was submitted.");

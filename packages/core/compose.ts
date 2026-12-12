@@ -7,11 +7,11 @@ import type {
   MediaAsset,
   ResolvedPost,
 } from "./types.ts";
-import { compositionPolicySchema, DEFAULT_QUOTE_DEPTH, DEFAULT_VIDEO_FRAME_THRESHOLD_SECONDS, MAX_EXPANDED_SOURCE_POSTS, MAX_QUOTE_DEPTH, SCHEMA_VERSION } from "./types.ts";
+import { compositionPolicySchema, DEFAULT_QUOTE_DEPTH, DEFAULT_VIDEO_FRAME_THRESHOLD_SECONDS, MAX_EXPANDED_SOURCE_POSTS, MAX_QUOTE_DEPTH, MAX_SOUNDCLOUD_MIX_TRACKS, SCHEMA_VERSION } from "./types.ts";
 import { combineAspects, explicitAudio, mediaAspect, tileRects, IMAGE_RECIPE_LONG_EDGE, IMAGE_RECIPE_MIN_TILE, VIDEO_RECIPE_LONG_EDGE, VIDEO_RECIPE_MIN_TILE, even } from "./render-recipe.ts";
 import { atprotoMarkdown } from "./providers/atproto-post.ts";
 import { availableQuoteNodes, quoteDateLabel, renderedQuoteDepth } from "./quote-policy.ts";
-import { assertSoundCloudAudioIntent, soundCloudPlaylistText } from "./soundcloud.ts";
+import { assertSoundCloudAudioIntent, soundCloudPlaylistMixText, soundCloudPlaylistText } from "./soundcloud.ts";
 import { isInstagramReel, parseSource } from "./url.ts";
 import { mediaSources, selectableMedia, planMedia } from "./media-tree.ts";
 import { renderedParentDepth, type ParentEntry } from "./parent-context.ts";
@@ -458,11 +458,52 @@ export function composePlan(
     const metadata = source.soundcloud!;
     if (policy.audio !== undefined) throw new Error("--audio chooses video-mosaic soundtracks; use --media for SoundCloud audio");
     if (metadata.kind === "playlist") {
-      if (policy.media === "selected" && policy.selectedMedia.length) throw new Error("SoundCloud playlists have no selectable media refs; choose auto, images, all, or none");
+      if (policy.media === "selected" && policy.selectedMedia.length) throw new Error("SoundCloud playlists have no selectable media refs; choose auto, images, all, audio, or none");
       if (policy.mediaOrder?.length) throw new Error("SoundCloud playlists have no media tile order");
+      const wantsMix = policy.soundcloudPlaylist === "mix" || (policy.media === "audio" && policy.soundcloudPlaylist !== "list");
+      if (wantsMix) {
+        if (!metadata.tracks.length) throw new Error("SoundCloud playlist has no tracks to mix");
+        if (metadata.tracks.length > MAX_SOUNDCLOUD_MIX_TRACKS) {
+          throw new Error(`SoundCloud audio mix supports at most ${MAX_SOUNDCLOUD_MIX_TRACKS} tracks; use --playlist-mode tracks for larger playlists`);
+        }
+        const gapSeconds = policy.soundcloudMixGapSeconds ?? 0;
+        const allTimed = metadata.tracks.every(track => track.durationSeconds !== undefined);
+        const totalDuration = allTimed
+          ? metadata.tracks.reduce((sum, track) => sum + track.durationSeconds!, 0) + gapSeconds * Math.max(0, metadata.tracks.length - 1)
+          : undefined;
+        const mixAsset: MediaAsset = {
+          ref: "1.1",
+          id: source.id,
+          kind: "audio",
+          url: source.canonicalUrl,
+          mimeType: "audio/mpeg",
+          acquisition: "soundcloud-playlist-mix",
+          ...(totalDuration && totalDuration > 0 ? { durationSeconds: totalDuration } : {}),
+          alt: "",
+        };
+        const mixSources: ResolvedPost[] = [{ ...source, media: [mixAsset] }];
+        const base: Omit<BlockPlan, "hash"> = {
+          schemaVersion: SCHEMA_VERSION,
+          sources: mixSources,
+          policy,
+          block: {
+            kind: "audio",
+            title: source.postTitle ?? "SoundCloud playlist",
+            markdown: soundCloudPlaylistMixText(metadata, metadata.description, source.canonicalUrl, gapSeconds),
+            canonicalSource: source.canonicalUrl,
+            selectedMedia: ["1.1"],
+            ...(metadata.artworkUrl ? { artworkUrl: metadata.artworkUrl } : {}),
+          },
+        };
+        return { ...base, hash: planHash(base) };
+      }
+      const cleanSources: ResolvedPost[] = posts.map(post =>
+        post.media.some(item => item.acquisition === "soundcloud-playlist-mix")
+          ? { ...post, media: post.media.filter(item => item.acquisition !== "soundcloud-playlist-mix") }
+          : post);
       const includeArtwork = ["auto", "all", "images"].includes(policy.media) && Boolean(metadata.artworkUrl);
       const markdown = soundCloudPlaylistText(metadata, metadata.description, false);
-      const base: Omit<BlockPlan, "hash"> = { schemaVersion: SCHEMA_VERSION, sources: posts, policy,
+      const base: Omit<BlockPlan, "hash"> = { schemaVersion: SCHEMA_VERSION, sources: cleanSources, policy,
         block: { kind: includeArtwork ? "image" : "text", title: source.postTitle ?? "SoundCloud playlist",
           markdown: includeArtwork ? `${markdown}\n\nSource: [SoundCloud playlist](${source.canonicalUrl})` : markdown,
           canonicalSource: source.canonicalUrl, selectedMedia: [],

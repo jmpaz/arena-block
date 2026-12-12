@@ -1,7 +1,7 @@
 import type { ResolvedPost, SoundCloudMetadata } from "../types.ts";
 import { MAX_SOUNDCLOUD_PLAYLIST_TRACKS } from "../types.ts";
 import { soundCloudPlaylistText, soundCloudTrackText } from "../soundcloud.ts";
-import { parseSource, type ParsedSource } from "../url.ts";
+import { parseSoundCloudPlaylistTrackUrl, parseSource, type ParsedSource } from "../url.ts";
 import type { SocialProvider } from "./provider.ts";
 
 type Json = Record<string, unknown>;
@@ -27,10 +27,25 @@ function artwork(value: unknown): string | undefined {
   } catch { /* reject malformed art */ }
   return undefined;
 }
-function canonical(value: unknown, kind: "track" | "playlist"): string {
+function attachSecret(raw: string, secret: string | undefined): string {
+  if (!secret || !/^s-[A-Za-z0-9_-]{4,128}$/.test(secret)) return raw;
+  try {
+    const url = new URL(raw);
+    const parts = url.pathname.split("/").filter(Boolean);
+    if (parts.at(-1) === secret || url.searchParams.get("secret_token") === secret) return raw;
+    url.pathname = `${url.pathname.replace(/\/$/, "")}/${secret}`;
+    return url.href;
+  } catch { return raw; }
+}
+function stripSecret(value: string): string {
+  return value.replace(/\/s-[A-Za-z0-9_-]{4,128}$/, "");
+}
+function canonical(value: unknown, kind: "track" | "playlist", allowPrivate = false, secret?: string): string {
   const raw = text(value);
   if (!raw) throw new Error(`SoundCloud ${kind} has no public source URL`);
-  const source = parseSource(raw);
+  const withSecret = allowPrivate ? attachSecret(raw, secret) : raw;
+  if (kind === "track" && allowPrivate) return parseSoundCloudPlaylistTrackUrl(withSecret, true);
+  const source = parseSource(withSecret);
   if (source.provider !== "soundcloud" || source.kind !== kind) throw new Error(`SoundCloud returned a different ${kind} URL`);
   return source.canonicalUrl;
 }
@@ -49,8 +64,10 @@ function artist(value: Json): string[] {
   const user = object(value.user);
   return credit ? [credit] : text(user?.username) ? [text(user?.username)!] : [];
 }
-function publicItem(value: Json, label: string): void {
-  if (value.sharing !== "public") throw new Error(`${label} is private or unavailable; refusing a partial capture`);
+function allowedSharing(value: Json, label: string, allowPrivate: boolean): void {
+  if (value.sharing === "public") return;
+  if (allowPrivate && value.sharing === "private") return;
+  throw new Error(`${label} is private or unavailable; refusing a partial capture`);
 }
 
 /** Decode only SoundCloud's embedded public page record. Never request its private API or stream endpoints. */
@@ -73,10 +90,14 @@ export function soundCloudPageRecord(html: string, kind: "track" | "playlist"): 
 }
 
 function soundCloudPostFromRecord(source: Extract<ParsedSource, { provider: "soundcloud" }>, data: Json): ResolvedPost {
-  publicItem(data, "SoundCloud source");
+  const allowPrivate = source.privateShare === true;
+  allowedSharing(data, "SoundCloud source", allowPrivate);
   const title = text(data.title);
   const id = positive(data.id);
-  if (!title || !id || canonical(data.permalink_url, source.kind) !== source.canonicalUrl) {
+  const resolvedUrl = canonical(data.permalink_url, source.kind, allowPrivate, text(data.secret_token));
+  const identityMatches = resolvedUrl === source.canonicalUrl
+    || (allowPrivate && stripSecret(resolvedUrl) === stripSecret(source.canonicalUrl));
+  if (!title || !id || !identityMatches) {
     throw new Error("SoundCloud page identity or title does not match the requested source");
   }
   const user = object(data.user);
@@ -96,15 +117,17 @@ function soundCloudPostFromRecord(source: Extract<ParsedSource, { provider: "sou
     const tracks = entries.map((value, index) => {
       const track = object(value);
       if (!track) throw new Error(`SoundCloud playlist entry ${index + 1} is unavailable`);
-      publicItem(track, `SoundCloud playlist entry ${index + 1}`);
+      allowedSharing(track, `SoundCloud playlist entry ${index + 1}`, allowPrivate);
       const trackTitle = text(track.title), trackID = positive(track.id);
       if (!trackTitle || !trackID) throw new Error(`SoundCloud playlist entry ${index + 1} is incomplete`);
-      return { id: String(trackID), title: trackTitle, artists: artist(track), url: canonical(track.permalink_url, "track"),
+      return { id: String(trackID), title: trackTitle, artists: artist(track),
+        url: canonical(track.permalink_url, "track", allowPrivate, text(track.secret_token)),
         ...(milliseconds(track.duration) ? { durationSeconds: milliseconds(track.duration) } : {}) };
     });
     const metadata: Extract<SoundCloudMetadata, { kind: "playlist" }> = {
       kind: "playlist", description, tracks, declaredTrackCount: count,
       ...(artwork(data.artwork_url) ? { artworkUrl: artwork(data.artwork_url) } : {}),
+      ...(allowPrivate ? { privateShare: true as const } : {}),
     };
     return { ...common, text: soundCloudPlaylistText(metadata, description, false), media: [], soundcloud: metadata };
   }
@@ -164,7 +187,7 @@ export class NativeSoundCloudProvider implements SocialProvider {
     const candidate = `https://soundcloud.com/${slug[0]}/${guessedSlug}`;
     const data = soundCloudPageRecord(await this.page(candidate, signal), "track");
     if (data.id !== id || canonical(data.permalink_url, "track") !== candidate) throw new Error(`SoundCloud playlist track ${id} did not match its public page`);
-    publicItem(data, `SoundCloud playlist track ${id}`);
+    allowedSharing(data, `SoundCloud playlist track ${id}`, false);
     return data;
   }
 

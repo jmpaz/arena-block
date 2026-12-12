@@ -2,7 +2,7 @@ import type { MediaAsset, ResolvedPost, SoundCloudMetadata } from "../../package
 import type { ParsedSource } from "../../packages/core/url.ts";
 import type { SocialProvider } from "../../packages/core/providers/provider.ts";
 import { MAX_SOUNDCLOUD_PLAYLIST_TRACKS } from "../../packages/core/types.ts";
-import { parseSource } from "../../packages/core/url.ts";
+import { parseSoundCloudPlaylistTrackUrl, parseSource } from "../../packages/core/url.ts";
 import { soundCloudPlaylistText, soundCloudTrackText } from "../../packages/core/soundcloud.ts";
 
 const MAX_PLAYLIST_TRACKS = MAX_SOUNDCLOUD_PLAYLIST_TRACKS;
@@ -101,19 +101,36 @@ function safeArtwork(info: Json): string | undefined {
   }
   return undefined;
 }
-function assertPublic(info: Json): void {
+function assertAvailability(info: Json, allowPrivate: boolean): void {
   const availability = text(info.availability);
-  if (availability && availability !== "public") {
-    throw new Error(`SoundCloud item is ${availability}; only publicly available tracks and playlists can be captured`);
-  }
+  if (!availability || availability === "public") return;
+  if (allowPrivate && ["private", "unlisted", "needs_auth"].includes(availability)) return;
+  throw new Error(`SoundCloud item is ${availability}; only publicly available tracks and playlists can be captured`);
 }
-function validateResolvedUrl(value: unknown, kind: "track" | "playlist", fallback: string): string {
+function attachSecretToken(raw: string, secret: string | undefined): string {
+  if (!secret || !/^s-[A-Za-z0-9_-]{4,128}$/.test(secret)) return raw;
+  try {
+    const url = new URL(raw);
+    const parts = url.pathname.split("/").filter(Boolean);
+    if (parts.at(-1) === secret || url.searchParams.get("secret_token") === secret) return raw;
+    url.pathname = `${url.pathname.replace(/\/$/, "")}/${secret}`;
+    return url.href;
+  } catch { return raw; }
+}
+function validateResolvedUrl(value: unknown, kind: "track" | "playlist", fallback: string, allowPrivate = false, secretToken?: string): string {
   const candidate = text(value) ?? fallback;
+  if (kind === "track" && allowPrivate) {
+    try { return parseSoundCloudPlaylistTrackUrl(attachSecretToken(candidate, secretToken), true); }
+    catch { throw new Error("yt-dlp returned a non-public or unsupported SoundCloud source URL"); }
+  }
   let parsed: ReturnType<typeof parseSource>;
-  try { parsed = parseSource(candidate); }
+  try { parsed = parseSource(attachSecretToken(candidate, allowPrivate ? secretToken : undefined)); }
   catch { throw new Error("yt-dlp returned a non-public or unsupported SoundCloud source URL"); }
   if (parsed.provider !== "soundcloud" || parsed.kind !== kind) throw new Error("yt-dlp returned a different SoundCloud item type");
   return parsed.canonicalUrl;
+}
+function stripSecretToken(url: string): string {
+  return url.replace(/\/s-[A-Za-z0-9_-]{4,128}$/, "");
 }
 function artists(info: Json): string[] {
   return strings(info.artists).length ? strings(info.artists)
@@ -121,14 +138,18 @@ function artists(info: Json): string[] {
       : text(info.uploader) ? [text(info.uploader)!.trim()] : [];
 }
 function sourceDescription(info: Json): string { return typeof info.description === "string" ? info.description : ""; }
-function author(info: Json, source: Extract<ParsedSource, { provider: "soundcloud" }>) {
+function author(info: Json, canonicalUrl: string) {
   const uploader = text(info.uploader);
-  return { handle: source.canonicalUrl.split("/")[3]!, ...(uploader ? { name: uploader } : {}) };
+  return { handle: canonicalUrl.split("/")[3]!, ...(uploader ? { name: uploader } : {}) };
 }
 function ensureInfoType(info: Json, source: Extract<ParsedSource, { provider: "soundcloud" }>): void {
-  assertPublic(info);
+  const allowPrivate = source.privateShare === true;
+  assertAvailability(info, allowPrivate);
   if (!text(info.title)) throw new Error("SoundCloud returned no title; refusing an incomplete capture");
-  if (validateResolvedUrl(info.webpage_url, source.kind, source.canonicalUrl) !== source.canonicalUrl) {
+  const resolved = validateResolvedUrl(info.webpage_url, source.kind, source.canonicalUrl, allowPrivate, text(info.secret_token));
+  const matches = resolved === source.canonicalUrl
+    || (allowPrivate && stripSecretToken(resolved) === stripSecretToken(source.canonicalUrl));
+  if (!matches) {
     throw new Error("yt-dlp resolved a different SoundCloud item; refusing to substitute its identity");
   }
 }
@@ -151,6 +172,7 @@ function trackMedia(info: Json, source: Extract<ParsedSource, { provider: "sound
     ...(safeArtwork(info) ? { artworkUrl: safeArtwork(info) } : {}),
     ...(durationSeconds ? { durationSeconds } : {}), originalDownloadAvailable: !!original,
     ...(typeof original?.ext === "string" ? { originalDownloadExtension: original.ext } : {}),
+    ...(source.privateShare ? { privateShare: true as const } : {}),
   };
   const acquisition: Pick<MediaAsset, "mimeType" | "sourceRole" | "acquisition"> = download
     ? { mimeType: AUDIO_MIME[download.ext as string], sourceRole: "original", acquisition: "soundcloud-original-download" }
@@ -160,6 +182,7 @@ function trackMedia(info: Json, source: Extract<ParsedSource, { provider: "sound
   return { metadata, media };
 }
 function playlistTracks(info: Json, source: Extract<ParsedSource, { provider: "soundcloud" }>): Extract<SoundCloudMetadata, { kind: "playlist" }> {
+  const allowPrivate = source.privateShare === true;
   const entries = Array.isArray(info.entries) ? info.entries : undefined;
   const declared = info.playlist_count;
   if (!entries || !Number.isSafeInteger(declared) || typeof declared !== "number" || declared < 0) {
@@ -170,12 +193,12 @@ function playlistTracks(info: Json, source: Extract<ParsedSource, { provider: "s
   const tracks = entries.map((value, index) => {
     const entry = object(value);
     if (!entry || !text(entry.title)) throw new Error(`SoundCloud playlist entry ${index + 1} is unavailable; refusing a partial playlist capture`);
-    assertPublic(entry);
-    const url = validateResolvedUrl(entry.webpage_url ?? entry.original_url, "track", "");
-    const entrySource = parseSource(url);
-    if (entrySource.provider !== "soundcloud") throw new Error(`SoundCloud playlist entry ${index + 1} has no public track identity`);
+    assertAvailability(entry, allowPrivate);
+    const url = validateResolvedUrl(entry.webpage_url ?? entry.original_url, "track", "", allowPrivate, text(entry.secret_token));
+    const parts = new URL(url).pathname.split("/").filter(Boolean);
+    const fallbackId = parts[1] ?? String(index + 1);
     return {
-      id: text(entry.id) ?? entrySource.id,
+      id: text(entry.id) ?? fallbackId,
       title: text(entry.title)!,
       artists: artists(entry),
       url,
@@ -185,11 +208,26 @@ function playlistTracks(info: Json, source: Extract<ParsedSource, { provider: "s
   return {
     kind: "playlist", description: sourceDescription(info), ...(safeArtwork(info) ? { artworkUrl: safeArtwork(info) } : {}),
     tracks, declaredTrackCount: declared,
+    ...(allowPrivate ? { privateShare: true as const } : {}),
   };
 }
 
 export class SoundCloudProvider implements SocialProvider {
   constructor(private readonly run: YtDlpRunner = runYtDlp) {}
+
+  async resolveTrackUrl(trackUrl: string, options: { allowPrivate?: boolean } = {}, signal?: AbortSignal): Promise<ResolvedPost> {
+    const canonicalUrl = parseSoundCloudPlaylistTrackUrl(trackUrl, options.allowPrivate === true);
+    const parts = new URL(canonicalUrl).pathname.split("/").filter(Boolean);
+    const privateShare = parts.length === 3;
+    const source: Extract<ParsedSource, { provider: "soundcloud" }> = {
+      provider: "soundcloud",
+      kind: "track",
+      id: parts[1]!,
+      canonicalUrl,
+      ...(privateShare ? { privateShare: true as const } : {}),
+    };
+    return this.resolve(source, signal);
+  }
 
   async resolve(input: ParsedSource, signal?: AbortSignal): Promise<ResolvedPost> {
     if (input.provider !== "soundcloud") throw new Error("Expected a SoundCloud track or playlist");
@@ -206,7 +244,7 @@ export class SoundCloudProvider implements SocialProvider {
     const timestamp = positive(info.timestamp);
     const postedAt = timestamp && Number.isFinite(timestamp * 1000) && timestamp * 1000 <= 8.64e15
       ? new Date(timestamp * 1000).toISOString() : undefined;
-    const common = { provider: "soundcloud" as const, canonicalUrl: input.canonicalUrl, author: author(info, input), postTitle: text(info.title)!,
+    const common = { provider: "soundcloud" as const, canonicalUrl: input.canonicalUrl, author: author(info, input.canonicalUrl), postTitle: text(info.title)!,
       ...(postedAt ? { postedAt } : {}) };
     if (input.kind === "track") {
       const { metadata, media } = trackMedia(info, input);

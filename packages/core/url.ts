@@ -23,7 +23,40 @@ export type ParsedSource =
   | { provider: "mastodon"; server: string; id: string; canonicalUrl: string }
   | { provider: "hackernews"; id: string; canonicalUrl: string }
   | { provider: "lobsters"; id: string; canonicalUrl: string; kind?: "story" }
-  | { provider: "soundcloud"; kind: "track" | "playlist"; id: string; canonicalUrl: string };
+  | { provider: "soundcloud"; kind: "track" | "playlist"; id: string; canonicalUrl: string; privateShare?: true };
+
+const SOUNDCLOUD_SECRET_TOKEN = /^s-[A-Za-z0-9_-]{4,128}$/;
+
+export function parseSoundCloudPlaylistTrackUrl(value: string, allowPrivate = false): string {
+  const url = new URL(value);
+  const host = url.hostname.toLowerCase().replace(/^www\./, "");
+  if (!["soundcloud.com", "m.soundcloud.com"].includes(host)
+    || url.protocol !== "https:" || url.username || url.password || url.port) {
+    throw new Error(`Expected a SoundCloud track URL: ${value}`);
+  }
+  const parts = url.pathname.split("/").filter(Boolean);
+  const collectionRoutes = new Set(["likes", "reposts", "tracks", "sets", "albums", "followers", "following"]);
+  const querySecret = url.searchParams.get("secret_token");
+  if (parts.length === 2 && !collectionRoutes.has(parts[0]!.toLowerCase()) && !collectionRoutes.has(parts[1]!.toLowerCase())) {
+    if (!/^[\w:-]+$/.test(parts[1]!)) throw new Error(`Expected a SoundCloud track URL: ${value}`);
+    if (querySecret !== null) {
+      if (!allowPrivate || !SOUNDCLOUD_SECRET_TOKEN.test(querySecret)) {
+        throw new Error("SoundCloud private links are not supported; use a public track or playlist URL");
+      }
+      return `https://soundcloud.com/${parts[0]}/${parts[1]}/${querySecret}`;
+    }
+    return `https://soundcloud.com/${parts[0]}/${parts[1]}`;
+  }
+  if (allowPrivate && parts.length === 3 && !collectionRoutes.has(parts[0]!.toLowerCase())
+    && !collectionRoutes.has(parts[1]!.toLowerCase()) && /^[\w:-]+$/.test(parts[1]!)
+    && SOUNDCLOUD_SECRET_TOKEN.test(parts[2]!)) {
+    if (querySecret !== null && querySecret !== parts[2]) {
+      throw new Error("Conflicting SoundCloud private share tokens");
+    }
+    return `https://soundcloud.com/${parts[0]}/${parts[1]}/${parts[2]}`;
+  }
+  throw new Error(`Expected a SoundCloud track URL: ${value}`);
+}
 
 export function atprotoActorPath(actor: string): string { return actor.replaceAll("%", "%25"); }
 
@@ -96,20 +129,32 @@ export function parseSource(value: string): ParsedSource {
   }
   if (["soundcloud.com", "m.soundcloud.com"].includes(host)) {
     if (url.protocol !== "https:" || url.username || url.password || url.port) throw new Error("SoundCloud URLs must use HTTPS without credentials or custom ports");
-    if (url.searchParams.has("secret_token")) throw new Error("SoundCloud private links are not supported; use a public track or playlist URL");
-    let kind: "track" | "playlist";
-    let id: string;
     const collectionRoutes = new Set(["likes", "reposts", "tracks", "sets", "albums", "followers", "following"]);
+    const querySecret = url.searchParams.get("secret_token");
     if (parts.length === 2 && !collectionRoutes.has(parts[0]!.toLowerCase())
       && !collectionRoutes.has(parts[1]!.toLowerCase())) {
-      kind = "track"; id = parts[1]!;
-    } else if (parts.length === 3 && parts[1] === "sets") {
-      kind = "playlist"; id = parts[2]!;
-    } else {
-      throw new Error(`Expected a public SoundCloud track or playlist URL: ${value}`);
+      if (querySecret !== null) throw new Error("SoundCloud private links are not supported; use a public track or playlist URL");
+      const id = parts[1]!;
+      if (!/^[\w:-]+$/.test(id) || id === "sets") throw new Error(`Expected a public SoundCloud track or playlist URL: ${value}`);
+      return { provider: "soundcloud", kind: "track", id, canonicalUrl: `https://soundcloud.com/${parts[0]}/${id}` };
     }
-    if (!/^[\w:-]+$/.test(id) || id === "sets") throw new Error(`Expected a public SoundCloud track or playlist URL: ${value}`);
-    return { provider: "soundcloud", kind, id, canonicalUrl: `https://soundcloud.com/${parts[0]}/${kind === "track" ? id : `sets/${id}`}` };
+    if (parts.length === 3 && parts[1] === "sets") {
+      const id = parts[2]!;
+      if (!/^[\w:-]+$/.test(id) || id === "sets") throw new Error(`Expected a public SoundCloud track or playlist URL: ${value}`);
+      if (querySecret !== null) {
+        if (!SOUNDCLOUD_SECRET_TOKEN.test(querySecret)) throw new Error(`Expected a valid SoundCloud private playlist share token: ${value}`);
+        return { provider: "soundcloud", kind: "playlist", id, canonicalUrl: `https://soundcloud.com/${parts[0]}/sets/${id}/${querySecret}`, privateShare: true };
+      }
+      return { provider: "soundcloud", kind: "playlist", id, canonicalUrl: `https://soundcloud.com/${parts[0]}/sets/${id}` };
+    }
+    if (parts.length === 4 && parts[1] === "sets" && SOUNDCLOUD_SECRET_TOKEN.test(parts[3]!)) {
+      const id = parts[2]!;
+      const token = parts[3]!;
+      if (!/^[\w:-]+$/.test(id) || id === "sets") throw new Error(`Expected a public SoundCloud track or playlist URL: ${value}`);
+      if (querySecret !== null && querySecret !== token) throw new Error("Conflicting SoundCloud private share tokens");
+      return { provider: "soundcloud", kind: "playlist", id, canonicalUrl: `https://soundcloud.com/${parts[0]}/sets/${id}/${token}`, privateShare: true };
+    }
+    throw new Error(`Expected a SoundCloud track or playlist URL: ${value}`);
   }
   if (host === "are.na" && parts[0] === "block") {
     if (url.protocol !== "https:" || url.username || url.password || url.port) throw new Error("Are.na block URLs must use HTTPS without credentials or custom ports");

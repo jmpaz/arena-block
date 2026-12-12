@@ -3,7 +3,8 @@ import { mkdir, readdir, rm, stat, copyFile, rename } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createCanvas, loadImage, type Image } from "@napi-rs/canvas";
 import type { BlockPlan, MediaAsset, ResolvedPost } from "./types.ts";
-import { parseSource } from "../packages/core/url.ts";
+import { parseSoundCloudPlaylistTrackUrl, parseSource } from "../packages/core/url.ts";
+import { MAX_SOUNDCLOUD_MIX_TRACKS } from "../packages/core/types.ts";
 import { mediaSources, planMedia } from "../packages/core/media-tree.ts";
 import { blockPlanSchema } from "./types.ts";
 import { inspectAudio } from "./audio-inspection.ts";
@@ -621,16 +622,206 @@ async function renderVideo(plan: BlockPlan, directory: string, options: RenderOp
   }
 }
 
+const MIX_BITRATES = [320_000, 256_000, 192_000, 160_000, 128_000, 96_000] as const;
+
+function escapeFfmetadata(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/([=;#\n])/g, "\\$1").replace(/\r/g, "");
+}
+
+export function selectMixBitrate(totalDurationSeconds: number, maximumBytes: number): number {
+  if (!(totalDurationSeconds > 0)) throw new MediaBudgetError("SoundCloud playlist mix has no measurable duration");
+  const budget = maximumBytes * 0.92;
+  const chosen = MIX_BITRATES.find(bps => (bps / 8) * totalDurationSeconds <= budget);
+  if (!chosen) {
+    const minutes = Math.round(totalDurationSeconds / 60);
+    throw new MediaBudgetError(`SoundCloud playlist mix (${minutes} minutes) exceeds the ${Math.round(maximumBytes / (1024 * 1024))} MiB attachment limit; use --playlist-mode tracks instead`);
+  }
+  return chosen;
+}
+
+export function buildMixChaptersMetadata(
+  title: string,
+  artist: string,
+  canonicalUrl: string,
+  tracks: Array<{ title: string; artists: string[]; durationSeconds: number }>,
+  gapSeconds = 0,
+): string {
+  const lines = [
+    ";FFMETADATA1",
+    `title=${escapeFfmetadata(title)}`,
+    `artist=${escapeFfmetadata(artist)}`,
+    `comment=${escapeFfmetadata(canonicalUrl)}`,
+  ];
+  let cursorMs = 0;
+  const gapMs = Math.round(gapSeconds * 1000);
+  tracks.forEach((track, index) => {
+    const durationMs = Math.max(1, Math.round(track.durationSeconds * 1000));
+    const endMs = cursorMs + durationMs;
+    const label = track.artists.length ? `${track.title} — ${track.artists.join(", ")}` : track.title;
+    lines.push("", "[CHAPTER]", "TIMEBASE=1/1000", `START=${cursorMs}`, `END=${endMs}`, `title=${escapeFfmetadata(label)}`);
+    cursorMs = endMs + (index + 1 < tracks.length ? gapMs : 0);
+  });
+  return `${lines.join("\n")}\n`;
+}
+
+async function renderSoundCloudPlaylistMix(plan: BlockPlan, directory: string, options: RenderOptions): Promise<RenderedMedia> {
+  const owner = selectedAudioSource(plan);
+  if (plan.sources.length !== 1 || owner?.provider !== "soundcloud" || owner.soundcloud?.kind !== "playlist") {
+    throw new Error("Audio mix plan does not identify a SoundCloud playlist");
+  }
+  const metadata = owner.soundcloud;
+  if (!metadata.tracks.length || metadata.tracks.length > MAX_SOUNDCLOUD_MIX_TRACKS) {
+    throw new Error(`SoundCloud playlist mix requires 1 to ${MAX_SOUNDCLOUD_MIX_TRACKS} tracks`);
+  }
+  const source = parseSource(owner.canonicalUrl);
+  if (source.provider !== "soundcloud" || source.kind !== "playlist" || source.canonicalUrl !== owner.canonicalUrl
+    || Boolean(source.privateShare) !== Boolean(metadata.privateShare)) {
+    throw new Error("Audio mix source is not a canonical SoundCloud playlist URL");
+  }
+  const assets = selectedAssets(plan);
+  if (assets.length !== 1 || assets[0]!.kind !== "audio" || assets[0]!.acquisition !== "soundcloud-playlist-mix" || assets[0]!.url !== source.canonicalUrl) {
+    throw new Error("Audio mix plan must select the SoundCloud playlist mix asset");
+  }
+  const gapSeconds = plan.policy.soundcloudMixGapSeconds ?? 0;
+  const signal = AbortSignal.any([...(options.signal ? [options.signal] : []), AbortSignal.timeout(options.downloadTimeoutMs ?? 900_000)]);
+  const maximumBytes = Math.min(ATTACHMENT_LIMIT_BYTES, Math.max(1, options.maximumAudioBytes ?? ATTACHMENT_LIMIT_BYTES));
+  const staging = join(directory, ".staging", crypto.randomUUID());
+  await mkdir(staging, { recursive: true });
+  const runDownload = options.ytDlp ?? runYtDlp;
+  const allowedInputExtensions = new Set(["mp3", "m4a", "wav", "flac", "ogg", "opus", "aac", "webm", "mp4"]);
+  const localProbeInput = ["-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,mp3,wav,flac,ogg,aac,matroska"];
+  const localMp3Input = ["-protocol_whitelist", "file,pipe", "-format_whitelist", "mp3"];
+  try {
+    const controller = new AbortController();
+    const bounded = AbortSignal.any([signal, controller.signal]);
+    const downloaded: Array<{ path: string; duration: number; title: string; artists: string[] }> = new Array(metadata.tracks.length);
+    let nextIndex = 0;
+    const worker = async () => {
+      try {
+        while (nextIndex < metadata.tracks.length) {
+          bounded.throwIfAborted();
+          const index = nextIndex++;
+          const track = metadata.tracks[index]!;
+          const trackUrl = parseSoundCloudPlaylistTrackUrl(track.url, metadata.privateShare === true);
+          if (trackUrl !== track.url) throw new Error(`SoundCloud playlist track ${index + 1} URL is not canonical`);
+          const prefix = `track-${String(index).padStart(4, "0")}.`;
+          const template = join(staging, `${prefix}%(ext)s`);
+          await runDownload([
+            "--no-playlist", "--abort-on-unavailable-fragments", "--no-keep-fragments",
+            "--format", "bestaudio[abr>128]/bestaudio[ext=mp3]/bestaudio",
+            "--max-filesize", "250M",
+            "--output", template, "--", trackUrl,
+          ], bounded);
+          bounded.throwIfAborted();
+          const files = (await readdir(staging)).filter(name => name.startsWith(prefix) && allowedInputExtensions.has(name.slice(prefix.length).toLowerCase()));
+          if (files.length !== 1) throw new Error(`yt-dlp did not produce an audio file for playlist track ${index + 1} (${track.title})`);
+          const path = join(staging, files[0]!);
+          const info = await stat(path);
+          if (!info.isFile() || info.size === 0) throw new Error(`Playlist track ${index + 1} (${track.title}) downloaded empty audio`);
+          const probed = JSON.parse(await inspectAudio([FFPROBE, "-v", "error", ...localProbeInput, "-show_streams", "-show_format", "-of", "json", path], bounded)) as {
+            format?: { duration?: string }; streams?: Array<{ codec_type?: string; disposition?: { attached_pic?: number } }>;
+          };
+          const streams = probed.streams ?? [];
+          if (!streams.some(stream => stream.codec_type === "audio") || streams.some(stream => stream.codec_type === "video" && stream.disposition?.attached_pic !== 1)) {
+            throw new Error(`Playlist track ${index + 1} (${track.title}) is not an audio-only file`);
+          }
+          const duration = Number(probed.format?.duration);
+          if (!(duration > 0)) throw new Error(`Playlist track ${index + 1} (${track.title}) has no measurable duration`);
+          if (track.durationSeconds !== undefined && Math.abs(duration - track.durationSeconds) > Math.max(1.5, track.durationSeconds * 0.03)) {
+            throw new Error(`Playlist track ${index + 1} (${track.title}) duration does not match SoundCloud metadata`);
+          }
+          const decoded = await inspectAudio([FFMPEG, "-v", "error", "-nostdin", "-xerror", "-err_detect", "explode", ...localProbeInput, "-i", path,
+            "-map", "0:a:0", "-vn", "-sn", "-dn", "-nostats", "-progress", "pipe:1", "-f", "null", "-"], bounded);
+          if (!/^progress=end\r?$/m.test(decoded)) {
+            throw new Error(`Playlist track ${index + 1} (${track.title}) failed full decode verification`);
+          }
+          downloaded[index] = { path, duration, title: track.title, artists: track.artists };
+        }
+      } catch (error) {
+        controller.abort(error);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(metadata.tracks.length, 3) }, worker));
+    bounded.throwIfAborted();
+
+    const totalDuration = downloaded.reduce((sum, item) => sum + item.duration, 0) + gapSeconds * Math.max(0, downloaded.length - 1);
+    const bitrate = selectMixBitrate(totalDuration, maximumBytes);
+    const chaptersPath = join(staging, "chapters.txt");
+    await Bun.write(chaptersPath, buildMixChaptersMetadata(
+      plan.block.title,
+      owner.author.name ?? owner.author.handle,
+      source.canonicalUrl,
+      downloaded.map(item => ({ title: item.title, artists: item.artists, durationSeconds: item.duration })),
+      gapSeconds,
+    ));
+
+    const inputs = downloaded.flatMap(item => ["-i", item.path]);
+    const metadataInputIndex = downloaded.length;
+    const filters: string[] = [];
+    const concatInputs: string[] = [];
+    downloaded.forEach((_item, index) => {
+      filters.push(`[${index}:a:0]aresample=44100:async=1,aformat=sample_fmts=fltp:channel_layouts=stereo[a${index}]`);
+      concatInputs.push(`[a${index}]`);
+      if (gapSeconds > 0 && index + 1 < downloaded.length) {
+        filters.push(`anullsrc=r=44100:cl=stereo:d=${gapSeconds.toFixed(3)}[g${index}]`);
+        concatInputs.push(`[g${index}]`);
+      }
+    });
+    filters.push(`${concatInputs.join("")}concat=n=${concatInputs.length}:v=0:a=1[mix]`);
+
+    const output = join(staging, "mix.mp3");
+    await run([
+      FFMPEG, "-nostdin", "-loglevel", "error",
+      ...inputs,
+      "-i", chaptersPath,
+      "-filter_complex", filters.join(";"),
+      "-map", "[mix]",
+      "-map_metadata", String(metadataInputIndex),
+      "-map_chapters", String(metadataInputIndex),
+      "-c:a", "libmp3lame", "-b:a", String(bitrate), "-id3v2_version", "3",
+      "-y", output,
+    ], signal);
+
+    const details = await stat(output);
+    if (!details.isFile() || details.size === 0) throw new Error("Rendered SoundCloud playlist mix is empty");
+    if (details.size > maximumBytes) throw new MediaBudgetError("Rendered SoundCloud playlist mix exceeds the attachment size limit");
+    const outputProbe = JSON.parse(await inspectAudio([FFPROBE, "-v", "error", ...localMp3Input, "-show_streams", "-show_format", "-of", "json", output], signal)) as {
+      format?: { format_name?: string; duration?: string }; streams?: Array<{ codec_type?: string; codec_name?: string }>;
+    };
+    const outStreams = outputProbe.streams ?? [];
+    if (!(outputProbe.format?.format_name?.split(",") ?? []).includes("mp3") || !outStreams.some(s => s.codec_type === "audio" && s.codec_name === "mp3")) {
+      throw new Error("Rendered SoundCloud playlist mix is not a valid MP3");
+    }
+    const outDuration = Number(outputProbe.format?.duration);
+    if (!(outDuration > 0) || Math.abs(outDuration - totalDuration) > Math.max(1.5, totalDuration * 0.02)) {
+      throw new Error("Rendered SoundCloud playlist mix duration disagrees with its tracks");
+    }
+    const verifyDecoded = await inspectAudio([FFMPEG, "-v", "error", "-nostdin", "-xerror", "-err_detect", "explode", ...localMp3Input, "-i", output,
+      "-map", "0:a:0", "-vn", "-sn", "-dn", "-nostats", "-progress", "pipe:1", "-f", "null", "-"], signal);
+    const outTimes = [...verifyDecoded.matchAll(/^out_time_us=(\d+)\r?$/gm)].map(match => Number(match[1]) / 1_000_000);
+    const actual = Math.max(0, ...outTimes);
+    if (!/^progress=end\r?$/m.test(verifyDecoded) || !(actual > 0) || Math.abs(actual - totalDuration) > Math.max(1.5, totalDuration * 0.02)) {
+      throw new Error("Rendered SoundCloud playlist mix failed decode verification; no damaged audio was saved");
+    }
+    return await storeMediaFile(directory, output, "mp3", signal);
+  } finally {
+    await rm(staging, { recursive: true, force: true });
+  }
+}
+
 async function renderSoundCloudAudio(plan: BlockPlan, directory: string, options: RenderOptions): Promise<RenderedMedia> {
   const owner = selectedAudioSource(plan);
+  if (owner?.provider === "soundcloud" && owner.soundcloud?.kind === "playlist") {
+    return renderSoundCloudPlaylistMix(plan, directory, options);
+  }
   if (plan.sources.length !== 1 || owner?.provider !== "soundcloud" || owner.soundcloud?.kind !== "track") {
     throw new Error("Audio plan does not identify a public SoundCloud track");
   }
-  const source = parseSource(owner.canonicalUrl);
-  if (source.provider !== "soundcloud" || source.kind !== "track" || source.canonicalUrl !== owner.canonicalUrl) throw new Error("Audio source is not a canonical public SoundCloud track URL");
+  const canonicalUrl = parseSoundCloudPlaylistTrackUrl(owner.canonicalUrl, owner.soundcloud.privateShare === true);
+  if (canonicalUrl !== owner.canonicalUrl) throw new Error("Audio source is not a canonical SoundCloud track URL");
   const assets = selectedAssets(plan);
   if (assets.length !== 1 || assets[0]!.kind !== "audio"
-    || !["soundcloud-original-download", "soundcloud-mp3"].includes(assets[0]!.acquisition ?? "") || assets[0]!.url !== source.canonicalUrl) {
+    || !["soundcloud-original-download", "soundcloud-mp3"].includes(assets[0]!.acquisition ?? "") || assets[0]!.url !== canonicalUrl) {
     throw new Error("Audio plan must select a SoundCloud track download");
   }
   const mp3 = assets[0]!.acquisition === "soundcloud-mp3";
@@ -645,9 +836,9 @@ async function renderSoundCloudAudio(plan: BlockPlan, directory: string, options
     const output = join(staging, "original.%(ext)s");
     const runDownload = options.ytDlp ?? runYtDlp;
     const formatArgs = mp3
-      ? ["--format", "bestaudio[ext=mp3]/bestaudio", "--extract-audio", "--audio-format", "mp3", "--audio-quality", "0", "--print", "after_move:%(id)s"]
+      ? ["--format", "bestaudio[abr>128]/bestaudio[ext=mp3]/bestaudio", "--extract-audio", "--audio-format", "mp3", "--audio-quality", "0", "--print", "after_move:%(id)s"]
       : ["--format", "download"];
-    const downloaded = await runDownload(["--no-playlist", "--abort-on-unavailable-fragments", "--no-keep-fragments", ...formatArgs, "--max-filesize", "250M", "--output", output, "--", source.canonicalUrl], signal);
+    const downloaded = await runDownload(["--no-playlist", "--abort-on-unavailable-fragments", "--no-keep-fragments", ...formatArgs, "--max-filesize", "250M", "--output", output, "--", canonicalUrl], signal);
     signal.throwIfAborted();
     if (mp3 && downloaded.stdout.trim() !== owner.soundcloud.trackId) throw new Error("SoundCloud downloaded a different track than the prepared source");
     const allowed = new Set(mp3 ? ["mp3"] : ["mp3", "m4a", "wav", "flac", "ogg", "opus", "aac"]);

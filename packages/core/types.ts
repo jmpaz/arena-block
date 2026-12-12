@@ -2,7 +2,7 @@ import { z } from "zod";
 import { excerptRecordSchema, excerptMarkdownHash, literalExcerptMarkdown } from "./excerpt-schema.ts";
 import { substackCaptureSchema, substackCapturesSchema, substackSourceKey, type SubstackCapture, type SubstackNote } from "./substack-record.ts";
 import { redditBrowserCaptureSchema, redditCapturesSchema, redditSourceKey, type RedditBrowserCapture } from "./reddit-record.ts";
-import { parseSource } from "./url.ts";
+import { parseSoundCloudPlaylistTrackUrl, parseSource } from "./url.ts";
 import { substackNoteVideo, substackNotePodcastAudio, substackPodcastAttributionSchema } from "./substack-note-attachments.ts";
 import { substackArticleRecordSchema, substackRelationSchema, substackThreadSchema, type SubstackArticleRecord } from "./substack-article-record.ts";
 import { planMedia } from "./media-tree.ts";
@@ -30,7 +30,7 @@ export const mediaAssetSchema = z.object({
     const url = new URL(value);
     return url.protocol === "https:" && !url.username && !url.password;
   }).optional(),
-  acquisition: z.enum(["soundcloud-original-download", "soundcloud-mp3", "substack-public-original"]).optional(),
+  acquisition: z.enum(["soundcloud-original-download", "soundcloud-mp3", "soundcloud-playlist-mix", "substack-public-original"]).optional(),
   sourceAttribution: substackPodcastAttributionSchema.optional(),
   alt: z.string().default(""),
 });
@@ -61,19 +61,37 @@ export const soundCloudArtworkUrlSchema = z.url().refine(value => {
 export const soundCloudTrackSchema = z.object({
   id: z.string().min(1), title: z.string().min(1), artists: z.array(z.string().min(1)),
   url: z.url().refine(value => {
-    try { const source = parseSource(value); return source.provider === "soundcloud" && source.kind === "track" && source.canonicalUrl === value; }
+    try { return parseSoundCloudPlaylistTrackUrl(value, true) === value; }
     catch { return false; }
-  }, "Expected a canonical public SoundCloud track URL"), durationSeconds: z.number().positive().optional(),
+  }, "Expected a canonical SoundCloud track URL"), durationSeconds: z.number().positive().optional(),
 });
 export const MAX_SOUNDCLOUD_PLAYLIST_TRACKS = 1000;
+export const MAX_SOUNDCLOUD_MIX_TRACKS = 100;
 export const soundCloudMetadataSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("track"), trackId: z.string().min(1), artists: z.array(z.string().min(1)), description: z.string(),
     artworkUrl: soundCloudArtworkUrlSchema.optional(), durationSeconds: z.number().positive().optional(), originalDownloadAvailable: z.boolean(),
-    originalDownloadExtension: z.string().optional() }),
+    originalDownloadExtension: z.string().optional(), privateShare: z.literal(true).optional() }),
   z.object({ kind: z.literal("playlist"), description: z.string(), artworkUrl: soundCloudArtworkUrlSchema.optional(), tracks: z.array(soundCloudTrackSchema),
-    declaredTrackCount: z.number().int().min(0).max(MAX_SOUNDCLOUD_PLAYLIST_TRACKS) }),
-]).refine(value => value.kind !== "playlist" || value.tracks.length === value.declaredTrackCount,
-  "SoundCloud playlist metadata must contain its full declared track count");
+    declaredTrackCount: z.number().int().min(0).max(MAX_SOUNDCLOUD_PLAYLIST_TRACKS),
+    privateShare: z.literal(true).optional() }),
+]).superRefine((value, context) => {
+  if (value.kind !== "playlist") return;
+  if (value.tracks.length !== value.declaredTrackCount) {
+    context.addIssue({ code: "custom", message: "SoundCloud playlist metadata must contain its full declared track count", path: ["tracks"] });
+  }
+  if (!value.privateShare) {
+    for (const [index, track] of value.tracks.entries()) {
+      try {
+        const parsed = parseSource(track.url);
+        if (parsed.provider !== "soundcloud" || parsed.kind !== "track" || parsed.canonicalUrl !== track.url) {
+          context.addIssue({ code: "custom", message: "Expected a canonical public SoundCloud track URL", path: ["tracks", index, "url"] });
+        }
+      } catch {
+        context.addIssue({ code: "custom", message: "Expected a canonical public SoundCloud track URL", path: ["tracks", index, "url"] });
+      }
+    }
+  }
+});
 export type SoundCloudMetadata = z.infer<typeof soundCloudMetadataSchema>;
 
 const strongRefSchema = z.object({ uri: z.string().startsWith("at://"), cid: z.string().min(1) });
@@ -271,6 +289,8 @@ export const compositionPolicySchema = z.object({
   // Undefined preserves each existing plan’s legacy quote credit presentation.
   quoteAuthorLink: z.enum(["source", "plain"]).optional(),
   separator: z.enum(["auto", "always", "never"]).default("auto"),
+  soundcloudPlaylist: z.enum(["auto", "mix", "list"]).optional(),
+  soundcloudMixGapSeconds: z.number().min(0).max(10).optional(),
 });
 export type CompositionPolicy = z.infer<typeof compositionPolicySchema>;
 
