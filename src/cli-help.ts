@@ -7,16 +7,16 @@ function outputWidth(stream: NodeJS.WriteStream): number {
 
 const optionGroups: Record<string, string[]> = {
   "Sources:": ["sourceUrl", "excerpt", "excerptFile", "excerptFormat", "extra", "substackCapture", "redditCapture", "threadExpansion", "manifest", "scope", "author", "select", "maxPosts", "maxRequests", "depth", "parentHeight"],
-  "Media:": ["media", "frame", "videoFrameThreshold", "mediaOrder", "audio"],
+  "Media:": ["media", "frame", "videoFrameThreshold", "mediaOrder", "audio", "playlistMode", "mix", "mixGap", "tracks"],
   "Text and quotes:": ["title", "quote", "quoteDepth", "quoteDates", "quoteAuthorLink", "separator"],
   "Files and output:": ["output", "outputDir", "plan", "layout", "canvas", "minScale", "descriptions", "json", "human", "verbose"],
-  "Saving:": ["to", "force", "dryRun", "initiator", "agent", "publish"],
+  "Saving:": ["to", "force", "dryRun", "detach", "queue", "each", "initiator", "agent", "publish"],
   "Configuration:": ["config", "profile", "daemon"],
 };
 
 const commandGroups: Record<string, string[]> = {
   "Compose and preview:": ["resolve", "plan", "render", "thread"],
-  "Save and recover:": ["publish", "save-intent", "save-status", "cancel-save", "retry-save", "replay-save", "replan-save", "resume"],
+  "Save and recover:": ["publish", "jobs", "save-intent", "save-status", "cancel-save", "retry-save", "replay-save", "replan-save", "resume"],
   "Inspect:": ["status", "metadata", "inspect", "attempt"],
   "Service and setup:": ["picker", "serve", "mcp", "version"],
 };

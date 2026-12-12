@@ -290,6 +290,12 @@ export class ArenaBlockStore {
     return row ? JSON.parse(row.context_json) : undefined;
   }
 
+  listSaveContexts(limit = 50): Array<{ id: string; context: SaveContext }> {
+    const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rows = this.database.query("SELECT id, context_json FROM save_contexts ORDER BY rowid DESC LIMIT ?").all(bounded) as Array<{ id: string; context_json: string }>;
+    return rows.map(row => ({ id: row.id, context: JSON.parse(row.context_json) as SaveContext }));
+  }
+
   recordSaveContext(id: string, context: SaveContext): void {
     this.requirePrivateState();
     this.database.transaction(() => {

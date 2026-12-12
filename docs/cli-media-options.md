@@ -33,3 +33,12 @@ arena-block render --plan ./plan.json --mosaic-layout compact -o ./comparison.mp
 With `--plan`, an explicit mosaic choice derives a new plan in memory for rendering or publishing. It preserves the retained writing, source snapshots, selection, frame choices and soundtrack, and leaves the original file untouched. Omit the option to use the saved layout and hash unchanged. No automatic migration changes existing saved plans.
 
 SoundCloud All/Audio requests must remain audio across helper and receiver boundaries; a source-link reply is refused before saving. Downloads abort on unavailable fragments. Both artist originals and MP3 output must pass bounded local-only container inspection and a complete decode with matching duration before upload. The inspection process has a 30-second deadline and bounded output; exceeding it reports an error.
+
+SoundCloud source URLs strip tracking query parameters (`si`, `utm_*`, `in`, fragments) while preserving canonical `/s-<token>` private share tokens for playlists. Playlists support four capture modes via `--playlist-mode auto|mix|tracks|list`:
+
+- `--playlist-mode mix` (shorthand `--mix`, or `--media audio` on a playlist) downloads all tracks in order, stitches them into a single chaptered MP3 mix within the attachment size budget (with optional `--mix-gap <0-10>` silence between tracks), and writes a cumulative-timestamped tracklist with source links into the block description.
+- `--playlist-mode tracks` saves each playlist track (or a 1-based `--tracks 1-5,7` subset) as its own audio block.
+- `--playlist-mode list` saves a text-only tracklist without cover artwork.
+- `--playlist-mode auto` keeps the default cover artwork image or text tracklist.
+
+Use `publish --detach` (or `--queue`) to submit captures immediately to the daemon's bounded worker queue and inspect progress with `arena-block jobs [--active] [--watch]`. Use `--each` to publish multiple supplied URLs as separate blocks.

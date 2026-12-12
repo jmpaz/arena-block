@@ -8,7 +8,8 @@ import { arenaBlockMetadataSchema } from "./metadata.ts";
 import { parseArenaBlockUrl } from "../packages/core/url.ts";
 import { z } from "zod";
 import { abortable, deadline } from "./bounded-io.ts";
-import { saveStatusSchema, retainedIntentSchema, type SaveSubmission, type SaveStatus, type SaveBackend } from "./save-gateway.ts";
+import { saveStatusSchema, saveSummarySchema, retainedIntentSchema, type SaveSubmission, type SaveStatus, type SaveSummary, type SaveBackend } from "./save-gateway.ts";
+export type { SaveSummary } from "./save-gateway.ts";
 import type { SaveIntent } from "./save-intent.ts";
 import type { UserConfig, SaveOrigin } from "./config.ts";
 import { credentialProfile } from "./config.ts";
@@ -399,6 +400,14 @@ export class ArenaBlockClient {
     return status;
   }
 
+  async listSaves(options: { limit?: number; activeOnly?: boolean } = {}, signal?: AbortSignal): Promise<SaveSummary[]> {
+    const params = new URLSearchParams();
+    if (options.limit !== undefined) params.set("limit", String(options.limit));
+    if (options.activeOnly) params.set("active", "1");
+    const suffix = params.size ? `?${params.toString()}` : "";
+    return z.object({ saves: z.array(saveSummarySchema) }).parse(await this.request(`/v1/saves${suffix}`, undefined, signal, 8_000)).saves;
+  }
+
   async cancelSave(id: string, origin: "cli" | "mcp-local" = "cli", signal?: AbortSignal): Promise<SaveStatus> {
     z.uuid().parse(id);
     const status = saveStatusSchema.parse(await this.request(`${origin === "cli" ? "/v1/saves" : "/v1/mcp-saves"}/${id}/cancel`, {}, signal, 10_000));
@@ -428,8 +437,12 @@ export class ArenaBlockClient {
     return { save: (input, signal) => this.save(input, "mcp-local", signal), status: (id, signal) => this.saveStatus(id, "mcp-local", signal), cancel: (id, signal) => this.cancelSave(id, "mcp-local", signal) };
   }
 
+  async queueIntent(plan: BlockPlan, intent: SaveIntent, remoteMode?: "summary" | "full", signal?: AbortSignal): Promise<SaveStatus> {
+    return this.beginCliSave({ plan, snapshot: intent.snapshot, snapshotSha256: intent.snapshotSha256, ...(remoteMode ? { remoteMode } : {}) }, signal);
+  }
+
   async publishIntent(plan: BlockPlan, intent: SaveIntent, remoteMode?: "summary" | "full", signal?: AbortSignal): Promise<PublicationReceipt> {
-    const status = await this.beginCliSave({ plan, snapshot: intent.snapshot, snapshotSha256: intent.snapshotSha256, ...(remoteMode ? { remoteMode } : {}) }, signal);
+    const status = await this.queueIntent(plan, intent, remoteMode, signal);
     return this.awaitCliSave(intent.snapshot.saveId, status, signal);
   }
 }

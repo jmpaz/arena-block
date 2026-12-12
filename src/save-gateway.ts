@@ -33,15 +33,124 @@ export const saveStatusSchema = publicationStateSchema.extend({
   ]),
 }).strict();
 export type SaveStatus = z.infer<typeof saveStatusSchema>;
+export const saveSummarySchema = z.object({
+  saveId: z.uuid(),
+  phase: saveStatusSchema.shape.phase,
+  active: z.boolean(),
+  queued: z.boolean(),
+  cancelRequested: z.boolean(),
+  title: z.string(),
+  kind: blockPlanSchema.shape.block.shape.kind,
+  canonicalSource: z.string(),
+  destinations: z.array(z.string()),
+  stage: z.string().optional(),
+  blockUrl: z.string().optional(),
+  receiptId: z.string().optional(),
+  error: z.string().optional(),
+  createdAt: z.string().optional(),
+  updatedAt: z.string().optional(),
+}).strict();
+export type SaveSummary = z.infer<typeof saveSummarySchema>;
 export type SaveBackend = { save(input: SaveSubmission, signal?: AbortSignal): Promise<SaveStatus>; status(id: string, signal?: AbortSignal): Promise<SaveStatus>; cancel(id: string, signal?: AbortSignal): Promise<SaveStatus> };
 
 /** All transports share the publisher, operation journal and immutable account scope. */
 export class SaveGateway {
-  private active = new Map<string, { controller: AbortController; pending: Promise<unknown>; submission: SaveSubmission; cancelRequested: boolean }>();
+  private active = new Map<string, { controller: AbortController; pending: Promise<unknown>; submission: SaveSubmission; cancelRequested: boolean; queued: boolean }>();
+  private runningCount = 0;
+  private waitQueue: Array<{ id: string; grant: () => void; reject: (reason: unknown) => void }> = [];
   private stopping = false;
   private readonly completions = new EventTarget();
   constructor(private readonly client: ArenaClient, private readonly publisher: ArenaPublisher, private readonly store: ArenaBlockStore,
-    private readonly credential: { profile: string; expectedAccountId?: number }, private readonly remotePolicy?: RemoteProvenancePolicy, private readonly timeoutMs = 600_000) {}
+    private readonly credential: { profile: string; expectedAccountId?: number }, private readonly remotePolicy?: RemoteProvenancePolicy, private readonly timeoutMs = 600_000,
+    private readonly maxConcurrent = 4, private readonly maxQueued = 64) {}
+
+  private acquireSlot(id: string, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return Promise.reject(signal.reason);
+    if (this.runningCount < this.maxConcurrent) {
+      this.runningCount++;
+      const entry = this.active.get(id);
+      if (entry) entry.queued = false;
+      return Promise.resolve();
+    }
+    const entry = this.active.get(id);
+    if (entry) entry.queued = true;
+    return new Promise<void>((resolve, reject) => {
+      const waiter = {
+        id,
+        grant: () => {
+          signal.removeEventListener("abort", onAbort);
+          this.runningCount++;
+          const entry = this.active.get(id);
+          if (entry) entry.queued = false;
+          this.completions.dispatchEvent(new Event(id));
+          resolve();
+        },
+        reject: (reason: unknown) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(reason);
+        },
+      };
+      const onAbort = () => {
+        this.waitQueue = this.waitQueue.filter(item => item !== waiter);
+        reject(signal.reason);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      this.waitQueue.push(waiter);
+    });
+  }
+
+  private releaseSlot(): void {
+    this.runningCount = Math.max(0, this.runningCount - 1);
+    while (this.runningCount < this.maxConcurrent && this.waitQueue.length > 0) {
+      const next = this.waitQueue.shift()!;
+      if (this.active.has(next.id)) {
+        next.grant();
+        break;
+      }
+    }
+  }
+
+  list(options: { limit?: number; activeOnly?: boolean } = {}): SaveSummary[] {
+    const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? 30)));
+    const rows = this.store.listSaveContexts(options.activeOnly ? 200 : limit);
+    const seen = new Set<string>();
+    const results: SaveSummary[] = [];
+    const summarize = (id: string, submission: SaveSubmission): SaveSummary => {
+      const status = this.status(id);
+      const entry = this.active.get(id);
+      const receipt = status.receipt;
+      return saveSummarySchema.parse({
+        saveId: id,
+        phase: status.phase,
+        active: status.active,
+        queued: Boolean(entry?.queued),
+        cancelRequested: status.cancelRequested,
+        title: submission.plan.block.title,
+        kind: submission.plan.block.kind,
+        canonicalSource: submission.plan.block.canonicalSource,
+        destinations: submission.snapshot.routing.destinations,
+        ...(receipt?.stage ? { stage: receipt.stage } : {}),
+        ...(receipt?.blockUrl ? { blockUrl: receipt.blockUrl } : {}),
+        ...(receipt?.id ? { receiptId: receipt.id } : {}),
+        ...(status.failure?.message ? { error: status.failure.message } : receipt?.error ? { error: receipt.error } : {}),
+        ...(receipt?.createdAt ? { createdAt: receipt.createdAt } : {}),
+        ...(receipt?.updatedAt ? { updatedAt: receipt.updatedAt } : {}),
+      });
+    };
+    for (const [id, entry] of this.active.entries()) {
+      seen.add(id);
+      results.push(summarize(id, entry.submission));
+    }
+    if (!options.activeOnly) {
+      for (const row of rows) {
+        if (seen.has(row.id)) continue;
+        seen.add(row.id);
+        results.push(summarize(row.id, row.context.submission));
+        if (results.length >= limit) break;
+      }
+    }
+    return results.slice(0, limit);
+  }
 
   status(id: string): SaveStatus {
     z.uuid().parse(id);
@@ -124,7 +233,15 @@ export class SaveGateway {
     const context = this.store.saveContext(id);
     if (context) this.store.updateSaveContext(id, { ...context, cancelRequested: true });
     const entry = this.active.get(id);
-    if (entry) { entry.cancelRequested = true; entry.controller.abort(new Error("Save cancellation requested; committed blocks and connections are retained")); }
+    if (entry) {
+      entry.cancelRequested = true;
+      entry.controller.abort(new Error("Save cancellation requested; committed blocks and connections are retained"));
+      const queuedIndex = this.waitQueue.findIndex(item => item.id === id);
+      if (queuedIndex >= 0) {
+        const [removed] = this.waitQueue.splice(queuedIndex, 1);
+        removed!.reject(entry.controller.signal.reason);
+      }
+    }
     return this.status(id);
   }
 
@@ -158,7 +275,7 @@ export class SaveGateway {
       if (!isDeepStrictEqual(running.submission, submission)) throw new Error("Save UUID already belongs to a different active intent");
       return this.status(id);
     }
-    if (this.active.size >= 16) throw new Error("Daemon has sixteen active saves; inspect status or cancel an existing save");
+    if (this.active.size >= this.maxQueued) throw new Error(`Daemon has ${this.maxQueued} active or queued saves; inspect status or cancel an existing save`);
     const preCancelled = !previous && this.store.isSaveCancelled(id);
     this.store.recordSaveContext(id, { submission, credentialProfile: this.credential.profile, observation: "prepared", cancelRequested: preCancelled });
     if (preCancelled) return this.status(id);
@@ -169,67 +286,63 @@ export class SaveGateway {
     }
     const controller = new AbortController();
     let publishingStarted = false;
+    let slotAcquired = false;
     const bounded = deadline(this.timeoutMs, controller.signal);
     const abort = () => controller.abort(signal?.reason);
     if (signal?.aborted) abort(); else signal?.addEventListener("abort", abort, { once: true });
     // Install the operation before authorization reads so a concurrent cancellation can reach it.
-    const pending = Promise.resolve().then(() => withArenaReads(async () => {
-      bounded.throwIfAborted();
-      const me = await this.client.me(bounded);
-      const accountId = z.number().int().positive().safe().parse(me.id);
-      if (this.credential.expectedAccountId !== undefined && this.credential.expectedAccountId !== accountId
-        || snapshot.authentication.expectedAccountId !== undefined && snapshot.authentication.expectedAccountId !== accountId) throw new Error("Authenticated Are.na account does not match the selected profile");
-      // Legacy plan reuse must prove block ownership under this actual account before writes.
-      const reused = this.store.operationState(id)?.receipt ?? (!snapshot.invocation.force ? this.store.latestReceiptForPlan(plan.hash) : undefined);
-      if (reused) {
-        const block = await this.client.block(reused.blockId, bounded);
-        if ((block.user as { id?: unknown } | undefined)?.id !== accountId) throw new Error("Existing receipt belongs to another or unverified account; use separate account state");
-        // A repeated ordinary publish has a new UUID. Finish the retained original
-        // under its own publisher lease before creating a later-save event. Resume
-        // reconciles each attempted placement, so no second block or connect is
-        // inferred from a cancelled client's last response.
-        if (reused.remoteProvenance && reused.remoteProvenance.saveId !== id
-          && (reused.status !== "verified" || reused.pendingDestinations?.length
-            || reused.remoteProvenance.state !== "verified")) {
-          try {
-            await this.publisher.resume(reused.id, [...new Set([...reused.destinations, ...(reused.pendingDestinations ?? [])])], bounded);
-          } catch (error) {
-            if (bounded.aborted) throw error;
-            const reason = error instanceof Error ? error.message : "unknown recovery error";
-            if (reason.includes("Are.na block processing failed")) {
-              throw new RetainedSaveRecoveryError(`The original retained block has failed processing on Are.na: ${reason}. Repeating publish will not create a replacement. Inspect arena-block inspect ${reused.id} and the block itself before choosing a repair; if Are.na later makes it available, retry the original save with arena-block retry-save ${reused.remoteProvenance.saveId}`);
+    const pending = Promise.resolve().then(async () => {
+      await this.acquireSlot(id, bounded);
+      slotAcquired = true;
+      return withArenaReads(async () => {
+        bounded.throwIfAborted();
+        const me = await this.client.me(bounded);
+        const accountId = z.number().int().positive().safe().parse(me.id);
+        if (this.credential.expectedAccountId !== undefined && this.credential.expectedAccountId !== accountId
+          || snapshot.authentication.expectedAccountId !== undefined && snapshot.authentication.expectedAccountId !== accountId) throw new Error("Authenticated Are.na account does not match the selected profile");
+        const reused = this.store.operationState(id)?.receipt ?? (!snapshot.invocation.force ? this.store.latestReceiptForPlan(plan.hash) : undefined);
+        if (reused) {
+          const block = await this.client.block(reused.blockId, bounded);
+          if ((block.user as { id?: unknown } | undefined)?.id !== accountId) throw new Error("Existing receipt belongs to another or unverified account; use separate account state");
+          if (reused.remoteProvenance && reused.remoteProvenance.saveId !== id
+            && (reused.status !== "verified" || reused.pendingDestinations?.length
+              || reused.remoteProvenance.state !== "verified")) {
+            try {
+              await this.publisher.resume(reused.id, [...new Set([...reused.destinations, ...(reused.pendingDestinations ?? [])])], bounded);
+            } catch (error) {
+              if (bounded.aborted) throw error;
+              const reason = error instanceof Error ? error.message : "unknown recovery error";
+              if (reason.includes("Are.na block processing failed")) {
+                throw new RetainedSaveRecoveryError(`The original retained block has failed processing on Are.na: ${reason}. Repeating publish will not create a replacement. Inspect arena-block inspect ${reused.id} and the block itself before choosing a repair; if Are.na later makes it available, retry the original save with arena-block retry-save ${reused.remoteProvenance.saveId}`);
+              }
+              throw new RetainedSaveRecoveryError(`The original retained block could not yet be recovered: ${reason}. Inspect arena-block inspect ${reused.id}; retry its original save with arena-block retry-save ${reused.remoteProvenance.saveId}`);
             }
-            throw new RetainedSaveRecoveryError(`The original retained block could not yet be recovered: ${reason}. Inspect arena-block inspect ${reused.id}; retry its original save with arena-block retry-save ${reused.remoteProvenance.saveId}`);
           }
         }
-      }
-      // Cancellation can also land after Are.na accepts POST but before its
-      // response reaches us. Reconcile that original UUID first; an unresolved
-      // create must never be replaced by a fresh POST from this new UUID.
-      const attempt = !reused && this.store.unresolvedCreation(plan.hash);
-      const original = attempt && this.store.remoteSaveForAttempt(attempt.id, plan.hash);
-      if (attempt && !original && remoteMode)
-        throw new RetainedSaveRecoveryError(`Unresolved creation has no unique original save identity; inspect arena-block attempt ${attempt.id} before another save`);
-      if (original && original.saveId !== id) {
-        const context = this.store.saveContext(original.saveId);
-        if (!context || context.accountId !== accountId || context.credentialProfile !== this.credential.profile
-          || context.submission.plan.hash !== plan.hash)
-          throw new RetainedSaveRecoveryError(`Original creation has unresolved account or intent; inspect arena-block attempt ${attempt!.id} before another save`);
-        const recovered = await this.save(context.submission, context.submission.snapshot.origin, bounded);
-        if (recovered.phase !== "saved")
-          throw new RetainedSaveRecoveryError(`Original creation is still active or uncertain; inspect arena-block save-status ${original.saveId} before another save`);
-      }
-      bounded.throwIfAborted();
-      this.store.bindSaveAccount(this.credential.profile, accountId);
-      const context: SaveContext = { submission, accountId, credentialProfile: this.credential.profile, observation: "running", cancelRequested: this.store.isSaveCancelled(id) };
-      this.store.updateSaveContext(id, context);
-      // A cancellation received during account verification remains effective after journaling.
-      bounded.throwIfAborted();
-      const request: PublishRequest = { plan, destinations: snapshot.routing.destinations, force: snapshot.invocation.force, operationId: id,
-        ...(remoteMode ? { remoteSave: { snapshot, snapshotSha256, mode: remoteMode } } : {}) };
-      publishingStarted = true;
-      await this.publisher.publish(request, bounded);
-    })).catch(error => {
+        const attempt = !reused && this.store.unresolvedCreation(plan.hash);
+        const original = attempt && this.store.remoteSaveForAttempt(attempt.id, plan.hash);
+        if (attempt && !original && remoteMode)
+          throw new RetainedSaveRecoveryError(`Unresolved creation has no unique original save identity; inspect arena-block attempt ${attempt.id} before another save`);
+        if (original && original.saveId !== id) {
+          const context = this.store.saveContext(original.saveId);
+          if (!context || context.accountId !== accountId || context.credentialProfile !== this.credential.profile
+            || context.submission.plan.hash !== plan.hash)
+            throw new RetainedSaveRecoveryError(`Original creation has unresolved account or intent; inspect arena-block attempt ${attempt!.id} before another save`);
+          const recovered = await this.save(context.submission, context.submission.snapshot.origin, bounded);
+          if (recovered.phase !== "saved")
+            throw new RetainedSaveRecoveryError(`Original creation is still active or uncertain; inspect arena-block save-status ${original.saveId} before another save`);
+        }
+        bounded.throwIfAborted();
+        this.store.bindSaveAccount(this.credential.profile, accountId);
+        const context: SaveContext = { submission, accountId, credentialProfile: this.credential.profile, observation: "running", cancelRequested: this.store.isSaveCancelled(id) };
+        this.store.updateSaveContext(id, context);
+        bounded.throwIfAborted();
+        const request: PublishRequest = { plan, destinations: snapshot.routing.destinations, force: snapshot.invocation.force, operationId: id,
+          ...(remoteMode ? { remoteSave: { snapshot, snapshotSha256, mode: remoteMode } } : {}) };
+        publishingStarted = true;
+        await this.publisher.publish(request, bounded);
+      });
+    }).catch(error => {
       const context = this.store.saveContext(id);
       if (context) {
         const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
@@ -248,10 +361,11 @@ export class SaveGateway {
       throw error;
     }).finally(() => {
       this.active.delete(id);
+      if (slotAcquired) this.releaseSlot();
       this.completions.dispatchEvent(new Event(id));
       signal?.removeEventListener("abort", abort);
     });
-    this.active.set(id, { controller, pending, submission, cancelRequested: false });
+    this.active.set(id, { controller, pending, submission, cancelRequested: false, queued: this.runningCount >= this.maxConcurrent });
     try { await abortable(pending, bounded); return this.status(id); }
     catch (error) {
       const status = this.store.saveContext(id) ? this.status(id) : undefined;

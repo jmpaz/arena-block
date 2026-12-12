@@ -300,6 +300,12 @@ export function createService(config: ServiceConfig, dependencies: { client?: Ar
       const saveRoot = url.pathname.startsWith("/v1/mcp-saves") ? "/v1/mcp-saves" : "/v1/saves";
       if (url.pathname === saveRoot || url.pathname.startsWith(`${saveRoot}/`)) {
         if (saveRoot === "/v1/mcp-saves" && !config.mcpPublishingEnabled) return json({ error: "MCP publishing is disabled on this daemon" }, 403);
+        if (request.method === "GET" && url.pathname === "/v1/saves") {
+          const rawLimit = url.searchParams.get("limit") ?? "30";
+          if (!/^[1-9][0-9]{0,2}$/.test(rawLimit) || Number(rawLimit) > 200) return json({ error: "Invalid save list limit" }, 400);
+          const activeOnly = url.searchParams.get("active") === "1";
+          return json({ saves: saves.list({ limit: Number(rawLimit), activeOnly }) });
+        }
         if (request.method === "POST" && url.pathname === saveRoot) {
           const input = saveSubmissionSchema.parse(await boundedJson(request, 4 * 1024 * 1024, deadline(10_000, request.signal)));
           // Cancel retained saves through the explicit cancel endpoint.

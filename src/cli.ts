@@ -3,14 +3,15 @@ import { planMedia } from "../packages/core/media-tree.ts";
 import { selectedPostMediaPolicy } from "./cli-media.ts";
 import { diagnoseSaveDestinations } from "./save-diagnostics.ts";
 import { snapshotDefaultChannel } from "./provenance-schema.ts";
-import { copyFile, open } from "node:fs/promises";
+import { copyFile, mkdir, open } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { Command, Option } from "commander";
 import { configureCliHelp } from "./cli-help.ts";
-import { ArenaBlockClient, PublicationError } from "./client.ts";
+import { ArenaBlockClient, PublicationError, type SaveSummary } from "./client.ts";
 import { composePlan, planHash, reviseMosaicLayout } from "./compose.ts";
-import { SocialResolver } from "./providers/index.ts";
+import { SocialResolver, SoundCloudProvider } from "./providers/index.ts";
+import { assignMediaRefs } from "../packages/core/providers/provider.ts";
 import { SubstackProvider } from "../packages/core/providers/substack.ts";
 import { bindSubstackCaptures, normalizeSubstackCapture, SUBSTACK_CAPTURE_MAX_BYTES } from "../packages/core/substack-record.ts";
 import { RedditProvider } from "../packages/core/providers/reddit.ts";
@@ -49,6 +50,10 @@ type Options = {
   quoteDates?: CompositionPolicy["quoteDates"];
   quoteAuthorLink?: CompositionPolicy["quoteAuthorLink"];
   audio?: string;
+  playlistMode?: "auto" | "mix" | "tracks" | "list";
+  mix?: boolean;
+  mixGap?: string;
+  tracks?: string;
   quote?: CompositionPolicy["quote"];
   separator?: CompositionPolicy["separator"];
   threadExpansion?: boolean;
@@ -57,6 +62,9 @@ type Options = {
   output?: string;
   plan?: string;
   force?: boolean;
+  detach?: boolean;
+  queue?: boolean;
+  each?: boolean;
   extra?: string[];
   substackCapture?: string[];
   redditCapture?: string[];
@@ -91,12 +99,54 @@ function audioSource(value: string, postCount: number): string {
   return `1.${value}`;
 }
 
+function effectivePlaylistMode(options: Options): "auto" | "mix" | "tracks" | "list" {
+  if (options.mix && options.playlistMode && !["auto", "mix"].includes(options.playlistMode)) {
+    throw new Error("--mix cannot be combined with --playlist-mode list or tracks");
+  }
+  return options.mix ? "mix" : options.playlistMode ?? "auto";
+}
+
+function parseTrackSelection(spec: string, total: number): number[] {
+  const indexes: number[] = [];
+  const seen = new Set<number>();
+  for (const part of spec.split(",").map(item => item.trim()).filter(Boolean)) {
+    const range = /^(\d+)-(\d+)$/.exec(part);
+    if (range) {
+      const start = Number(range[1]), end = Number(range[2]);
+      if (start < 1 || end < start || end > total) {
+        throw new Error(`Track range ${part} is outside 1-${total}`);
+      }
+      for (let i = start; i <= end; i++) {
+        if (!seen.has(i)) { seen.add(i); indexes.push(i - 1); }
+      }
+      continue;
+    }
+    if (!/^\d+$/.test(part)) throw new Error(`Invalid --tracks entry: ${part} (use e.g. 1-5 or 1,3,5)`);
+    const index = Number(part);
+    if (index < 1 || index > total) throw new Error(`Track index ${index} is outside 1-${total}`);
+    if (!seen.has(index)) { seen.add(index); indexes.push(index - 1); }
+  }
+  if (!indexes.length) throw new Error("--tracks selected no tracks");
+  return indexes;
+}
+
 function policy(options: Options, postCount: number): Partial<CompositionPolicy> {
   const media = options.media ?? "auto";
   const indexes = /^\d+(?:[+,]\d+)*$/.test(media);
   if (indexes && postCount !== 1) throw new Error("Bare media indexes require one post; use post.media refs for multiple posts");
   const selectedMedia = indexes ? media.split(/[+,]/).map(value => `1.${value}`)
     : /^\d+\.\d+/.test(media) ? media.split(",").map(value => value.trim()) : [];
+  const playlistMode = effectivePlaylistMode(options);
+  let mixGapSeconds: number | undefined;
+  if (options.mixGap !== undefined) {
+    mixGapSeconds = Number(options.mixGap);
+    if (!Number.isFinite(mixGapSeconds) || mixGapSeconds < 0 || mixGapSeconds > 10) {
+      throw new Error("--mix-gap must be a number of seconds between 0 and 10");
+    }
+    if (playlistMode !== "mix" && media !== "audio") {
+      throw new Error("--mix-gap requires --mix or --playlist-mode mix");
+    }
+  }
   return {
     media: selectedMedia.length ? "selected" : media === "all+quotes" ? "all" : media as CompositionPolicy["media"],
     selectedMedia,
@@ -114,6 +164,8 @@ function policy(options: Options, postCount: number): Partial<CompositionPolicy>
     separator: options.separator ?? "auto",
     threadExpansion: options.threadExpansion ? "on" : "off",
     ...(options.audio ? { audio: audioSource(options.audio, postCount) } : {}),
+    ...(playlistMode === "mix" || playlistMode === "list" ? { soundcloudPlaylist: playlistMode } : {}),
+    ...(mixGapSeconds !== undefined ? { soundcloudMixGapSeconds: mixGapSeconds } : {}),
   };
 }
 
@@ -206,6 +258,35 @@ function client(): ArenaBlockClient {
   return new ArenaBlockClient(endpoint, token);
 }
 
+async function localPlaylistTrackPlans(values: string[], options: Options): Promise<{ plans: BlockPlan[]; destinations: string[]; playlistTitle: string; playlistUrl: string }> {
+  const { inputs, resolver } = await captureInputs(values, options);
+  if (inputs.refs.length !== 1 || options.extra?.length) {
+    throw new Error("--playlist-mode tracks expects a single SoundCloud playlist URL");
+  }
+  const resolved = await resolver.resolveComposition(inputs.refs, [], { media: "none", threadExpansion: "off" });
+  const playlist = resolved.posts[0];
+  if (!playlist || playlist.provider !== "soundcloud" || playlist.soundcloud?.kind !== "playlist") {
+    throw new Error("--playlist-mode tracks only applies to a SoundCloud playlist URL");
+  }
+  const metadata = playlist.soundcloud;
+  if (!metadata.tracks.length) throw new Error("SoundCloud playlist has no tracks");
+  const selectedIndexes = options.tracks ? parseTrackSelection(options.tracks, metadata.tracks.length) : metadata.tracks.map((_, index) => index);
+  const soundcloud = new SoundCloudProvider();
+  const trackMediaMode = options.media === "none" ? "none" : "audio";
+  const results: BlockPlan[] = new Array(selectedIndexes.length);
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < selectedIndexes.length) {
+      const slot = cursor++;
+      const track = metadata.tracks[selectedIndexes[slot]!]!;
+      const post = assignMediaRefs(await soundcloud.resolveTrackUrl(track.url, { allowPrivate: metadata.privateShare === true }), 0);
+      results[slot] = composePlan([post], { media: trackMediaMode, threadExpansion: "off" });
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(selectedIndexes.length, 3) }, worker));
+  return { plans: results, destinations: inputs.destinations, playlistTitle: playlist.postTitle ?? "SoundCloud playlist", playlistUrl: playlist.canonicalUrl };
+}
+
 function addCompositionOptions(command: Command, extras = true): Command {
   if (extras) command.option("--extra <url>", "add supplementary media from a post or Are.na block; repeatable", (value, values: string[]) => [...values, value], []);
   return command
@@ -217,6 +298,10 @@ function addCompositionOptions(command: Command, extras = true): Command {
     .option("--substack-capture <path>", "read a retained Substack source record; repeatable", (value, values: string[]) => [...values, value], [])
     .option("--reddit-capture <path>", "read a retained Reddit source record; repeatable", (value, values: string[]) => [...values, value], [])
     .option("--media <mode>", "auto, none, all, all+quotes, images, video, audio, indexes (1+4) or refs (1.1,1.4); all+quotes adds quoted attachments; all/types exclude them", "auto")
+    .addOption(new Option("--playlist-mode <mode>", "SoundCloud playlist mode: auto (cover/list), mix (single audio mix block), tracks (one audio block per track), or list").choices(["auto", "mix", "tracks", "list"]))
+    .option("--mix", "capture a SoundCloud playlist as a single chaptered audio mix block")
+    .option("--mix-gap <seconds>", "silence in seconds between tracks in a SoundCloud audio mix (0-10)")
+    .option("--tracks <range>", "1-based SoundCloud playlist track selection for --playlist-mode tracks, e.g. 1-5 or 1,3,5")
     .option("--frame <refs>", "use source poster frames for video refs, such as 1.1,2.1")
     .option("--video <refs>", "keep moving video for refs regardless of the frame default, such as 1.1,2.1")
     .option("--video-frame-threshold <seconds>", "default to frames above this duration; 1-86400 seconds, default 1500; --video overrides it")
@@ -286,7 +371,7 @@ program.enablePositionalOptions();
 // choice unless the subcommand supplies its own choice.
 program.hook("preAction", (root, command) => {
   if (command === root) return;
-  for (const key of ["threadExpansion", "media", "quoteAuthorLink", "parentDepth", "parentStyle", "video", "frame", "videoFrameThreshold", "mosaicLayout", "sourceUrl", "title", "excerpt", "excerptFile", "excerptFormat"] as const) {
+  for (const key of ["threadExpansion", "media", "playlistMode", "mix", "mixGap", "tracks", "quoteAuthorLink", "parentDepth", "parentStyle", "video", "frame", "videoFrameThreshold", "mosaicLayout", "sourceUrl", "title", "excerpt", "excerptFile", "excerptFormat"] as const) {
     const source = command.getOptionValueSource(key);
     if (root.getOptionValueSource(key) === "cli" && (source === undefined || source === "default")
       && command.options.some(option => option.attributeName() === key)) {
@@ -313,6 +398,16 @@ addCompositionOptions(program.command("resolve").description("Read normalized so
 
 addCompositionOptions(program.command("plan").description("Create a block plan for review").argument("[refs...]").option("--json", "print stable JSON"))
   .action(async (refs: string[], options: Options) => {
+    if (effectivePlaylistMode(options) === "tracks") {
+      const batch = await localPlaylistTrackPlans(refs, options);
+      if (options.json) {
+        console.log(JSON.stringify({ playlistTitle: batch.playlistTitle, playlistUrl: batch.playlistUrl, plans: batch.plans }, null, 2));
+      } else {
+        console.log(`${batch.playlistTitle} · ${batch.plans.length} tracks · ${batch.playlistUrl}\n`);
+        batch.plans.forEach((plan, index) => console.log(`[${index + 1}/${batch.plans.length}] ${displayPlan(plan)}\n`));
+      }
+      return;
+    }
     const { plan } = await localPlan(refs, options);
     console.log(options.json ? JSON.stringify(plan, null, 2) : displayPlan(plan));
   });
@@ -321,11 +416,32 @@ addCompositionOptions(program.command("render").description("Render a local medi
   .option("-o, --output <path>", "write rendered media to this file")
   .option("--plan <path>", "render a saved local plan")
   .option("--layout <mode>", "reading (pages) or wallpaper (overview)")
-  .option("--output-dir <path>", "write layout pages and their coverage report here")
+  .option("--output-dir <path>", "write layout pages or playlist tracks here")
   .option("--canvas <width>x<height>", "canvas size; defaults: reading 4096x4096, wallpaper 1440x2560")
   .option("--min-scale <number>", "minimum image scale for reading pages; default 1"))
   .action(async (refs: string[], options: Options) => {
     if (options.plan && (refs.length || options.extra?.length || options.redditCapture?.length || options.substackCapture?.length || options.sourceUrl || options.title || options.excerpt !== undefined || options.excerptFile !== undefined || options.excerptFormat)) throw new Error("--plan cannot accompany source URLs, source/title overrides, excerpt input, --extra, --reddit-capture, or --substack-capture");
+    if (effectivePlaylistMode(options) === "tracks") {
+      if (!options.outputDir || options.output || options.layout) {
+        throw new Error("Rendering --playlist-mode tracks requires --output-dir without -o or --layout");
+      }
+      const batch = await localPlaylistTrackPlans(refs, options);
+      const { renderPlan } = await import("./render.ts");
+      const directory = process.env.ARENA_BLOCK_CACHE_DIR ?? `${process.env.HOME}/.cache/arena-block`;
+      await mkdir(options.outputDir, { recursive: true });
+      const written: Array<{ index: number; title: string; path: string; mimeType: string; size: number }> = [];
+      for (const [index, plan] of batch.plans.entries()) {
+        const media = await renderPlan(plan, join(directory, "rendered"), { localPreview: true });
+        if (!media) continue;
+        const slug = plan.block.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 64) || `track-${index + 1}`;
+        const dest = join(options.outputDir, `${String(index + 1).padStart(2, "0")}-${slug}.${media.extension}`);
+        await copyFile(media.path, dest);
+        written.push({ index: index + 1, title: plan.block.title, path: dest, mimeType: media.mimeType, size: media.size });
+        console.error(`[${index + 1}/${batch.plans.length}] ${dest} (${media.mimeType} ${media.size} bytes)`);
+      }
+      console.log(JSON.stringify({ playlistTitle: batch.playlistTitle, tracks: written }, null, 2));
+      return;
+    }
     if (options.layout && !["reading", "wallpaper"].includes(options.layout)) throw new Error("--layout must be reading or wallpaper");
     if (options.layout ? (!options.outputDir || options.output) : (!options.output || options.outputDir || options.canvas || options.minScale)) {
       throw new Error("Normal rendering requires -o; --layout requires --output-dir and writes local preview pages");
@@ -359,7 +475,21 @@ addCompositionOptions(program.command("render").description("Render a local medi
     console.error(`${media.mimeType} ${media.size} bytes`);
   });
 
+function formatSaveSummaryTable(saves: SaveSummary[]): string {
+  if (!saves.length) return "No saves recorded.";
+  const glyph = (item: SaveSummary) => item.queued ? "○" : item.active ? "●" : item.phase === "saved" ? "✓" : item.phase === "cancelled" ? "×" : "!";
+  const label = (item: SaveSummary) => item.queued ? "queued" : item.active ? (item.stage ?? item.phase) : item.phase;
+  return saves.map(item => {
+    const title = item.title.replace(/\s+/g, " ").slice(0, 44);
+    const tail = item.blockUrl ?? item.error ?? `${item.destinations.length} ch`;
+    return `${glyph(item)} ${label(item).padEnd(10)} ${item.kind.padEnd(6)} ${title.padEnd(45)} ${item.saveId.slice(0, 8)}  ${tail}`;
+  }).join("\n");
+}
+
 addCompositionOptions(addReceiptOptions(program.command("publish").description("Save a block through the daemon").argument("[refs...]").option("--plan <path>", "save an existing local plan").option("--force", "allow a new publication of an already saved plan"))
+  .option("-d, --detach", "queue the save in the daemon and return immediately")
+  .option("--queue", "alias for --detach")
+  .option("--each", "publish each supplied URL as its own separate block")
   .option("--config <path>", "read a private configuration file").option("--dry-run", "print the proposed save and destinations locally")
   .option("--profile <name>", "use this configured account profile")
   .option("--initiator <kind>", "declare the initiator: human, agent, automation, or unknown", "unknown")
@@ -367,17 +497,96 @@ addCompositionOptions(addReceiptOptions(program.command("publish").description("
   .action(async (refs: string[], options: Options) => {
     activeReceiptOptions = options;
     const display = receiptOutputMode(options, Boolean(process.stdout.isTTY));
-    if (options.plan && (refs.length || options.extra?.length || options.redditCapture?.length || options.substackCapture?.length || options.sourceUrl || options.title || options.excerpt !== undefined || options.excerptFile !== undefined || options.excerptFormat)) throw new Error("--plan cannot accompany source URLs, source/title overrides, excerpt input, --extra, --reddit-capture, or --substack-capture");
+    const detached = Boolean(options.detach || options.queue);
+    const playlistMode = effectivePlaylistMode(options);
+    if (options.plan && (refs.length || options.extra?.length || options.redditCapture?.length || options.substackCapture?.length || options.sourceUrl || options.title || options.excerpt !== undefined || options.excerptFile !== undefined || options.excerptFormat || options.each || playlistMode === "tracks")) throw new Error("--plan cannot accompany source URLs, source/title overrides, excerpt input, --each, --playlist-mode tracks, --extra, --reddit-capture, or --substack-capture");
+
+    const buildIntent = (plan: BlockPlan, destinations: string[], inputSourceRefs: string[] | undefined, config: Awaited<ReturnType<typeof loadUserConfig>>) => {
+      const legacyDefaults = (process.env.ARENA_BLOCK_DEFAULT_CHANNELS ?? "").split(",").filter(Boolean);
+      return prepareSaveIntent(plan, config, {
+        origin: "cli",
+        initiator: initiatorSchema.parse({ kind: options.initiator, identityBasis: options.initiator === "unknown" ? "unknown" : "declared", ...(options.agent ? { label: options.agent } : {}) }),
+        destinations, legacyDefaults, operation: "publish", force: options.force, credentialProfile: options.profile,
+        inputSourceRefs,
+        inputDestinationArgs: [...(options.to ?? []), ...refs.filter(ref => arenaDestination(ref))],
+        sourceRevision: cliBuild.revision ?? undefined, sourceId: cliBuild.sourceId,
+      });
+    };
+
+    const config = await loadUserConfig(options.config ?? program.opts().config);
+    const provenanceBase = process.env.ARENA_BLOCK_PROVENANCE_DIR ?? join(process.env.ARENA_BLOCK_STATE_DIR ?? join(process.env.HOME!, ".local/share/arena-block"), "provenance");
+
+    if (playlistMode === "tracks" || options.each) {
+      let items: Array<{ plan: BlockPlan; destinations: string[]; sourceRefs: string[] }>;
+      if (playlistMode === "tracks") {
+        const batch = await localPlaylistTrackPlans(refs, options);
+        items = batch.plans.map(plan => ({ plan, destinations: batch.destinations, sourceRefs: [plan.block.canonicalSource] }));
+      } else {
+        const split = splitInputs(refs, options.to);
+        if (!split.refs.length) throw new Error("At least one source URL is required with --each");
+        items = [];
+        for (const singleRef of split.refs) {
+          const planned = await localPlan([singleRef], { ...options, each: false, to: split.destinations });
+          items.push({ plan: planned.plan, destinations: planned.destinations, sourceRefs: [singleRef] });
+        }
+      }
+      const intents = items.map(item => ({ ...item, intent: buildIntent(item.plan, item.destinations, item.sourceRefs, config) }));
+      if (options.dryRun) {
+        console.log(JSON.stringify(intents.map(entry => entry.intent), null, 2));
+        return;
+      }
+      const daemon = client();
+      await daemon.assertSaveProfile(config, "cli", options.profile);
+      if (detached) {
+        const queued: Array<{ saveId: string; phase: string; title: string; kind: string; canonicalSource: string; destinations: string[] }> = [];
+        for (const entry of intents) {
+          const remoteMode = config.provenance.remoteSnapshot !== "none" && snapshotDefaultChannel(entry.intent.snapshot)?.included
+            ? config.provenance.remoteSnapshot : undefined;
+          if (config.provenance.local) await writeSaveIntent(entry.intent, provenanceBase);
+          const status = await daemon.queueIntent(entry.plan, entry.intent, remoteMode);
+          queued.push({ saveId: status.saveId, phase: status.phase, title: entry.plan.block.title, kind: entry.plan.block.kind,
+            canonicalSource: entry.plan.block.canonicalSource, destinations: entry.intent.snapshot.routing.destinations });
+        }
+        if (display === "json") {
+          console.log(JSON.stringify({ detached: true, count: queued.length, saves: queued }, null, 2));
+        } else {
+          console.log(`Queued ${queued.length} save${queued.length === 1 ? "" : "s"} in daemon:`);
+          queued.forEach((item, index) => console.log(`  ${index + 1}. ${item.title} (${item.kind}) · ${item.saveId.slice(0, 8)}`));
+          console.log("Watch progress: arena-block jobs --watch");
+        }
+        return;
+      }
+      const results: Array<{ index: number; saveId: string; title: string; blockUrl?: string; error?: string; receipt?: PublicationReceipt }> = [];
+      let failures = 0;
+      for (const [index, entry] of intents.entries()) {
+        const operationId = entry.intent.snapshot.saveId;
+        const remoteMode = config.provenance.remoteSnapshot !== "none" && snapshotDefaultChannel(entry.intent.snapshot)?.included
+          ? config.provenance.remoteSnapshot : undefined;
+        const provenanceDirectory = config.provenance.local ? await writeSaveIntent(entry.intent, provenanceBase) : undefined;
+        if (display === "human") console.error(`[${index + 1}/${intents.length}] ${entry.plan.block.title}`);
+        try {
+          const receipt = await publicationWithProgress(daemon, entry.plan, entry.intent.snapshot.routing.destinations,
+            signal => daemon.publishIntent(entry.plan, entry.intent, remoteMode, signal), undefined, operationId, true, display === "human" ? "stdout" : "none");
+          if (provenanceDirectory) { try { await writeSaveResult(provenanceDirectory, { receipt }); } catch {} }
+          results.push({ index: index + 1, saveId: operationId, title: entry.plan.block.title, blockUrl: receipt.blockUrl, receipt });
+          if (display === "human") console.log(`  ✓ ${entry.plan.block.title} → ${receipt.blockUrl}`);
+        } catch (error) {
+          failures++;
+          const message = error instanceof Error ? error.message : String(error);
+          if (provenanceDirectory) { try { await writeSaveResult(provenanceDirectory, { error: message }); } catch {} }
+          results.push({ index: index + 1, saveId: operationId, title: entry.plan.block.title, error: message });
+          if (display === "human") console.error(`  ! ${entry.plan.block.title}: ${message} (save-status ${operationId})`);
+        }
+      }
+      if (display === "json") console.log(JSON.stringify({ count: results.length, failures, results }, null, 2));
+      if (failures > 0) process.exitCode = 1;
+      return;
+    }
+
     const planned = options.plan
       ? { plan: await readLocalPlan(options.plan, options.mosaicLayout), destinations: options.to ?? [] }
       : await localPlan(refs, options);
-    const config = await loadUserConfig(options.config ?? program.opts().config);
-    const legacyDefaults = (process.env.ARENA_BLOCK_DEFAULT_CHANNELS ?? "").split(",").filter(Boolean);
-    const intent = prepareSaveIntent(planned.plan, config, { origin: "cli", initiator: initiatorSchema.parse({ kind: options.initiator, identityBasis: options.initiator === "unknown" ? "unknown" : "declared", ...(options.agent ? { label: options.agent } : {}) }),
-      destinations: planned.destinations, legacyDefaults, operation: "publish", force: options.force, credentialProfile: options.profile,
-      inputSourceRefs: options.plan ? undefined : [...(splitInputs(refs).refs.length ? splitInputs(refs).refs : (options.excerpt !== undefined || options.excerptFile !== undefined) && options.sourceUrl ? [options.sourceUrl] : []), ...(options.extra ?? [])],
-      inputDestinationArgs: [...(options.to ?? []), ...refs.filter(ref => arenaDestination(ref))],
-      sourceRevision: cliBuild.revision ?? undefined, sourceId: cliBuild.sourceId });
+    const intent = buildIntent(planned.plan, planned.destinations, options.plan ? undefined : [...(splitInputs(refs).refs.length ? splitInputs(refs).refs : (options.excerpt !== undefined || options.excerptFile !== undefined) && options.sourceUrl ? [options.sourceUrl] : []), ...(options.extra ?? [])], config);
     const destinations = intent.snapshot.routing.destinations;
     if (options.dryRun) { console.log(JSON.stringify(intent, null, 2)); return; }
     const remoteSave = config.provenance.remoteSnapshot !== "none" && snapshotDefaultChannel(intent.snapshot)?.included
@@ -386,9 +595,20 @@ addCompositionOptions(addReceiptOptions(program.command("publish").description("
     await daemon.assertSaveProfile(config, "cli", options.profile);
     const operationId = intent.snapshot.saveId;
     activeSaveId = operationId;
-    const provenanceDirectory = config.provenance.local ? await writeSaveIntent(intent,
-      process.env.ARENA_BLOCK_PROVENANCE_DIR ?? join(process.env.ARENA_BLOCK_STATE_DIR ?? join(process.env.HOME!, ".local/share/arena-block"), "provenance")) : undefined;
+    const provenanceDirectory = config.provenance.local ? await writeSaveIntent(intent, provenanceBase) : undefined;
     activeProvenanceDirectory = provenanceDirectory;
+    if (detached) {
+      const status = await daemon.queueIntent(planned.plan, intent, remoteSave?.mode);
+      if (display === "json") {
+        console.log(JSON.stringify({ detached: true, saveId: status.saveId, status, destinations, title: planned.plan.block.title, kind: planned.plan.block.kind, canonicalSource: planned.plan.block.canonicalSource }, null, 2));
+      } else {
+        console.log(`Queued · ${planned.plan.block.title} (${planned.plan.block.kind})`);
+        console.log(`Save UUID: ${status.saveId}`);
+        console.log(`Status: arena-block save-status ${status.saveId}`);
+        console.log("Watch: arena-block jobs --watch");
+      }
+      return;
+    }
     let published = false;
     try {
       let receipt;
@@ -414,6 +634,32 @@ addCompositionOptions(addReceiptOptions(program.command("publish").description("
       if (display !== "human" && !(error instanceof PublicationError && error.saveStatus)) console.error(`Save UUID: ${operationId}\nStatus: arena-block save-status ${operationId}\nRecovery: arena-block retry-save ${operationId}`);
       throw error;
     } finally { if (!published && provenanceDirectory && display !== "human") console.error(`Private save snapshot: ${provenanceDirectory}`); }
+  });
+
+program.command("jobs").aliases(["queue", "saves"]).description("List active, queued, and recent daemon saves")
+  .option("--active", "show only active or queued saves")
+  .option("--limit <count>", "maximum rows to return (1-200)", "30")
+  .option("-w, --watch", "refresh until active and queued saves finish")
+  .option("--json", "print structured JSON")
+  .action(async (options: { active?: boolean; limit?: string; watch?: boolean; json?: boolean }) => {
+    const limit = Number(options.limit ?? 30);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new Error("--limit must be an integer between 1 and 200");
+    const daemon = client();
+    const renderOnce = async (): Promise<SaveSummary[]> => {
+      const list = await daemon.listSaves({ limit, activeOnly: Boolean(options.active) });
+      if (options.json) console.log(JSON.stringify(list, null, 2));
+      else {
+        if (options.watch && process.stdout.isTTY) process.stdout.write("\x1b[2J\x1b[H");
+        console.log(formatSaveSummaryTable(list));
+      }
+      return list;
+    };
+    let current = await renderOnce();
+    if (!options.watch) return;
+    while (current.some(item => item.active || item.queued)) {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      current = await renderOnce();
+    }
   });
 
 program.command("replan-save").description("Create a revised local plan from an unsaved capture")
@@ -487,10 +733,18 @@ program.command("save-status").description("Read a retained save by UUID").argum
 program.command("cancel-save").description("Stop active work and retain completed saves").argument("<save-id>")
   .action(async (id: string) => console.log(JSON.stringify(await client().cancelSave(id), null, 2)));
 addReceiptOptions(program.command("retry-save").description("Retry a retained save with its original UUID and plan").argument("<save-id>"))
+  .option("-d, --detach", "queue the retry in the daemon and return immediately")
+  .option("--queue", "alias for --detach")
   .action(async (id: string, options: Options) => {
     activeReceiptOptions = options; activeSaveId = id;
     const display = receiptOutputMode(options, Boolean(process.stdout.isTTY));
     const daemon = client(), intent = await daemon.retainedIntent(id);
+    if (options.detach || options.queue) {
+      const status = await daemon.beginCliRetry(id);
+      if (display === "json") console.log(JSON.stringify({ detached: true, saveId: status.saveId, status }, null, 2));
+      else console.log(`Queued retry · ${status.saveId}\nWatch: arena-block jobs --watch`);
+      return;
+    }
     const receipt = await publicationWithProgress(daemon, intent.snapshot.plan, intent.snapshot.routing.destinations, signal => daemon.retrySave(id, signal), undefined, id, true, display === "human" ? "stdout" : "none");
     await printReceipt(receipt, options, { saveId: id, defaultChannel: snapshotDefaultChannel(intent.snapshot)?.channel }, daemon);
   });
